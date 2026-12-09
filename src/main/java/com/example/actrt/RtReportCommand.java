@@ -95,6 +95,7 @@ public final class RtReportCommand extends CommandBase {
         field(b, "frame", RtPass.frameSummary(), true);
         field(b, "shadowStats", bufferSummary(RtPass.lastShadow, RtPass.lastShadowW, RtPass.lastShadowH), true);
         field(b, "lightStats", LightComposite.lastStats(), true);
+        field(b, "lights", SceneLights.describeFirst(), true);
         field(b, "depth", depthSummary(), true);
         field(b, "native", nativeSummary(), false);
         b.append("}\n");

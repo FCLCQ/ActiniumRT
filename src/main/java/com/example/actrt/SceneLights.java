@@ -113,11 +113,16 @@ public final class SceneLights {
             return;
         }
         float strength = RtConfig.lightStrength / 100.0f;
-        double eyeY = player.posY + player.getEyeHeight();
+        // 必须用插值位置：实体的渲染位置是 lastTick + (pos - lastTick) * pt，
+        // 直接用 posX 会让光源每 tick 跳一次，而画面是连续的，于是光斑相对地形滑动。
+        double ipx = player.lastTickPosX + (player.posX - player.lastTickPosX) * pt;
+        double ipy = player.lastTickPosY + (player.posY - player.lastTickPosY) * pt;
+        double ipz = player.lastTickPosZ + (player.posZ - player.lastTickPosZ) * pt;
+        double eyeY = ipy + player.getEyeHeight();
         CANDIDATES.clear();
         if (RtConfig.heldLight) {
-            addHeld(player, player.getHeldItemMainhand(), eyeY, strength, 1.0);
-            addHeld(player, player.getHeldItemOffhand(), eyeY, strength, -1.0);
+            addHeld(player, player.getHeldItemMainhand(), ipx, eyeY, ipz, pt, strength, 1.0);
+            addHeld(player, player.getHeldItemOffhand(), ipx, eyeY, ipz, pt, strength, -1.0);
         }
         for (int i = 0; i < blocks; i++) {
             float t = Math.min(1.0f, blev[i] / 15.0f);
@@ -134,7 +139,7 @@ public final class SceneLights {
         // The shader spends its four per-pixel occlusion rays on the first four lights.
         // Rank candidates by their estimated contribution at the player so distant, dim
         // lights cannot evict a nearby bright light or leave it without an occlusion ray.
-        final double ex = player.posX, ey = eyeY, ez = player.posZ;
+        final double ex = ipx, ey = eyeY, ez = ipz;
         java.util.Collections.sort(CANDIDATES, new java.util.Comparator<float[]>() {
             @Override
             public int compare(float[] a, float[] b) {
@@ -163,23 +168,48 @@ public final class SceneLights {
         return BUFFER;
     }
 
-    private static void addHeld(EntityPlayer player, ItemStack stack, double eyeY, float strength,
-                                double side) {
+    private static float interp(float prev, float cur, float pt) {
+        float d = cur - prev;
+        while (d < -180.0F) d += 360.0F;
+        while (d >= 180.0F) d -= 360.0F;
+        return prev + pt * d;
+    }
+
+    private static void addHeld(EntityPlayer player, ItemStack stack,
+                                double px, double eyeY, double pz, float pt,
+                                float strength, double side) {
         if (stack == null || stack.isEmpty() || !(stack.getItem() instanceof ItemBlock)) return;
         Block block = ((ItemBlock) stack.getItem()).getBlock();
         IBlockState state = block.getDefaultState();
         int level = state.getLightValue();
         if (level <= 0) return;
 
-        // 把光源放在手部位置，只用身体/头部偏航角（不含相机俯仰）：
-        // 若按眼睛位置加视线方向放置，玩家转动视角时光源就会移动，
-        // 导致物品仍在手上、光影却随视角偏移。
-        double yaw = Math.toRadians(player.rotationYaw);
-        double fx = -Math.sin(yaw), fz = Math.cos(yaw);
-        double rx = -Math.cos(yaw), rz = -Math.sin(yaw);
-        double x = player.posX + fx * 0.28 + rx * 0.30 * side;
-        double y = eyeY - 0.35;
-        double z = player.posZ + fz * 0.28 + rz * 0.30 * side;
+        // 光源要落在实际渲染出来的手的位置上，第一人称与第三人称的差别很大：
+        // 第一人称的手是随视角（偏航加俯仰）摆动的，放在视线前方偏右下；
+        // 第三人称的手随身体朝向（renderYawOffset），不跟相机俯仰。
+        // 两种都使用插值角度，否则光源会在 tick 边界上跳。
+        boolean firstPerson = net.minecraft.client.Minecraft.getMinecraft().gameSettings.thirdPersonView == 0;
+        double x, y, z;
+        if (firstPerson) {
+            float yawDeg = interp(player.prevRotationYaw, player.rotationYaw, pt);
+            float pitchDeg = interp(player.prevRotationPitch, player.rotationPitch, pt);
+            double yaw = Math.toRadians(yawDeg);
+            double pitch = Math.toRadians(pitchDeg);
+            double cp = Math.cos(pitch);
+            double fx = -Math.sin(yaw) * cp, fy = -Math.sin(pitch), fz = Math.cos(yaw) * cp;
+            double rx = -Math.cos(yaw), rz = -Math.sin(yaw);
+            x = px + fx * 0.55 + rx * 0.32 * side;
+            y = eyeY + fy * 0.55 - 0.26;
+            z = pz + fz * 0.55 + rz * 0.32 * side;
+        } else {
+            float bodyYaw = interp(player.prevRenderYawOffset, player.renderYawOffset, pt);
+            double yaw = Math.toRadians(bodyYaw);
+            double fx = -Math.sin(yaw), fz = Math.cos(yaw);
+            double rx = -Math.cos(yaw), rz = -Math.sin(yaw);
+            x = px + fx * 0.28 + rx * 0.30 * side;
+            y = eyeY - 0.35;
+            z = pz + fz * 0.28 + rz * 0.30 * side;
+        }
 
         float[] c = colorFor(block);
         float t = Math.min(1.0f, level / 15.0f);
@@ -201,6 +231,15 @@ public final class SceneLights {
                               float r, float g, float b, float intensity) {
         if (intensity <= 0.0f || radius == 0.0f) return;
         CANDIDATES.add(new float[]{(float) x, (float) y, (float) z, radius, r, g, b, intensity});
+    }
+
+    /** 首个候选光源的位置、半径与强度，供 /actrt report 记录。 */
+    public static String describeFirst() {
+        if (CANDIDATES.isEmpty()) return "none";
+        float[] l = CANDIDATES.get(0);
+        return String.format(java.util.Locale.US,
+                "count=%d first=(%.2f,%.2f,%.2f) r=%.1f i=%.2f",
+                CANDIDATES.size(), l[0], l[1], l[2], Math.abs(l[3]), l[7]);
     }
 
     private static float[] colorFor(Block block) {
