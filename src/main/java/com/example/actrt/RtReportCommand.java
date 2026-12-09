@@ -1,0 +1,177 @@
+package com.example.actrt;
+
+import net.minecraft.command.CommandBase;
+import net.minecraft.command.CommandException;
+import net.minecraft.command.ICommandSender;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.text.TextComponentString;
+import net.minecraftforge.fml.common.Loader;
+
+import fw.DepthAccess;
+import fw.ProjectionInfo;
+
+import java.io.File;
+import java.io.PrintWriter;
+import java.util.Collections;
+import java.util.List;
+
+/**
+ * 客户端命令 {@code /actrt report}：把当前渲染状态写成 JSON，代替截图反馈。
+ *
+ * <p>报告包含环境判定、设备信息、配置、上一帧的耗时、场景规模、阴影与点光源缓冲区的数值统计、
+ * Iris 深度纹理编号与原生返回值。这些都是数字或枚举，不依赖对画面的主观描述。
+ */
+public final class RtReportCommand extends CommandBase {
+
+    public static final String NAME = "actrt";
+
+    @Override
+    public String getName() {
+        return NAME;
+    }
+
+    @Override
+    public String getUsage(ICommandSender sender) {
+        return "/actrt report";
+    }
+
+    @Override
+    public int getRequiredPermissionLevel() {
+        return 0;
+    }
+
+    @Override
+    public boolean checkPermission(MinecraftServer server, ICommandSender sender) {
+        return true;
+    }
+
+    @Override
+    public List<String> getAliases() {
+        return Collections.singletonList("actrtreport");
+    }
+
+    @Override
+    public List<String> getTabCompletions(MinecraftServer server, ICommandSender sender,
+                                          String[] args, BlockPos pos) {
+        return Collections.emptyList();
+    }
+
+    @Override
+    public boolean isUsernameIndex(String[] args, int index) {
+        return false;
+    }
+
+    @Override
+    public void execute(MinecraftServer server, ICommandSender sender, String[] args)
+            throws CommandException {
+        if (args.length == 0 || !"report".equalsIgnoreCase(args[0])) {
+            sender.sendMessage(new TextComponentString("用法：" + getUsage(sender)));
+            return;
+        }
+        try {
+            File out = writeReport();
+            sender.sendMessage(new TextComponentString("ActiniumRT 报告已写入 " + out.getAbsolutePath()));
+            System.out.println("[ActiniumRT] report -> " + out.getAbsolutePath());
+        } catch (Throwable t) {
+            sender.sendMessage(new TextComponentString("报告写入失败：" + t));
+        }
+    }
+
+    /** 生成报告文件并返回路径；内容为扁平 JSON，便于直接贴到 issue。 */
+    public static File writeReport() throws Exception {
+        File dir = Loader.instance().getConfigDir();
+        if (!dir.isDirectory() && !dir.mkdirs()) {
+            throw new IllegalStateException("无法创建 " + dir);
+        }
+        File out = new File(dir, "actrt-report.json");
+        StringBuilder b = new StringBuilder();
+        b.append("{\n");
+        field(b, "version", ActiniumRt.VERSION, true);
+        field(b, "capability", RtCapability.summaryLine(), true);
+        field(b, "device", RtCapability.deviceSummary(), true);
+        field(b, "config", configSummary(), true);
+        field(b, "scene", sceneSummary(), true);
+        field(b, "frame", RtPass.frameSummary(), true);
+        field(b, "shadowStats", bufferSummary(RtPass.lastShadow, RtPass.lastShadowW, RtPass.lastShadowH), true);
+        field(b, "lightStats", LightComposite.lastStats(), true);
+        field(b, "depth", depthSummary(), true);
+        field(b, "native", nativeSummary(), false);
+        b.append("}\n");
+        try (PrintWriter w = new PrintWriter(out, "UTF-8")) {
+            w.print(b);
+        }
+        return out;
+    }
+
+    private static void field(StringBuilder b, String key, String value, boolean comma) {
+        b.append("  \"").append(key).append("\": \"").append(escape(value)).append('"');
+        b.append(comma ? ",\n" : "\n");
+    }
+
+    private static String escape(String s) {
+        if (s == null) return "";
+        return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n");
+    }
+
+    private static String configSummary() {
+        return "enabled=" + RtConfig.enabled
+                + " sunShadows=" + RtConfig.sunShadows
+                + " strength=" + RtConfig.strengthPct
+                + " samples=" + RtConfig.samples
+                + " downscale=" + RtConfig.downscale
+                + " radius=" + RtConfig.shadowRadius
+                + " ao=" + RtConfig.aoStrength + "/" + RtConfig.aoSamples
+                + " plants=" + RtConfig.plantShadows
+                + " player=" + RtConfig.playerShadow
+                + " lights=" + RtConfig.dynamicLights + "/" + RtConfig.lightShadows
+                + "/" + RtConfig.lightStrength
+                + " depthMask=" + RtConfig.depthMask
+                + " upsample=" + RtConfig.depthUpsample
+                + " cache=" + RtConfig.geometryCache
+                + " debugStats=" + RtConfig.debugStats;
+    }
+
+    private static String sceneSummary() {
+        return "vertices=" + SceneGeometry.vertexCount
+                + " translucent=" + SceneGeometry.transVertexCount
+                + " dynamic=" + SceneGeometry.dynVertexCount
+                + " shadowOnly=" + SceneGeometry.shadowVertexCount
+                + " staticRevision=" + SceneGeometry.staticRevision()
+                + " gridCells=" + SceneGeometry.lightGridCellCount()
+                + " matrixSource=" + SceneInput.matrixSource;
+    }
+
+    private static String nativeSummary() {
+        return "available=" + RtNative.isAvailable()
+                + " loadError=" + (RtNative.loadError() == null ? "-" : RtNative.loadError())
+                + " gridUploadRc=" + RtPass.lastGridUploadRc
+                + " gridUploads=" + RtPass.gridUploads;
+    }
+
+    private static String depthSummary() {
+        return "irisDepthTexture=" + DepthAccess.irisDepthTexture()
+                + " near=" + ProjectionInfo.near
+                + " far=" + ProjectionInfo.far;
+    }
+
+    /** 可见度缓冲区的统计：均值、最小值、暗像素占比与直方图，用数字表达"影子多黑"。 */
+    private static String bufferSummary(byte[] rgba, int w, int h) {
+        if (rgba == null || w <= 0 || h <= 0) return "unavailable";
+        int n = Math.min(rgba.length / 4, w * h);
+        int[] hist = new int[8];
+        long sum = 0;
+        int min = 255, dark = 0;
+        for (int i = 0; i < n; i++) {
+            int v = rgba[i * 4] & 0xFF;
+            sum += v;
+            if (v < min) min = v;
+            if (v < 128) dark++;
+            hist[Math.min(7, v / 32)]++;
+        }
+        return String.format(java.util.Locale.US,
+                "w=%d h=%d mean=%.1f min=%d darkPct=%.1f hist=%d/%d/%d/%d/%d/%d/%d/%d",
+                w, h, sum / (double) n, min, dark * 100.0 / n,
+                hist[0], hist[1], hist[2], hist[3], hist[4], hist[5], hist[6], hist[7]);
+    }
+}

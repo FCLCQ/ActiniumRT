@@ -72,5 +72,6 @@ PR 只需要过前两个 job，不需要装 Rust 或 NDK。`native-build` 只在
 ## 代码与文档
 
 - 不引入新的第三方依赖，除非在 PR 里说明体积与许可证。
-- 修复渲染问题的 PR 附上复现场景：光影包、分辨率、渲染距离、相关模组。
+- 修复渲染问题的 PR 附上复现场景：光影包、分辨率、渲染距离、相关模组，以及 `/actrt report`
+  生成的 `config/actrt-report.json`。
 - 提交信息用 `type(scope): description`，例如 `fix(scene): correct masked plant quads`。

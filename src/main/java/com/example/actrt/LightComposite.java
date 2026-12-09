@@ -248,6 +248,25 @@ public final class LightComposite {
         }
     }
 
+    /** 最近一次点光源缓冲区的数值统计（按需计算，命令调用时才跑一遍）。 */
+    public static String lastStats() {
+        byte[] buf = pending;
+        if (buf == null || pendingW <= 0 || pendingH <= 0) return "unavailable";
+        int n = Math.min(buf.length / 4, pendingW * pendingH);
+        long sum = 0;
+        int max = 0, lit = 0;
+        for (int i = 0; i < n; i++) {
+            int r = buf[i * 4] & 0xFF, g = buf[i * 4 + 1] & 0xFF, bl = buf[i * 4 + 2] & 0xFF;
+            int v = Math.max(r, Math.max(g, bl));
+            sum += v;
+            if (v > max) max = v;
+            if (v > 8) lit++;
+        }
+        return String.format(java.util.Locale.US,
+                "w=%d h=%d mean=%.1f max=%d litPct=%.1f", pendingW, pendingH,
+                sum / (double) n, max, lit * 100.0 / n);
+    }
+
     private static int bindingOf(int unit) {
         GL13.glActiveTexture(GL13.GL_TEXTURE0 + unit);
         int id = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);

@@ -71,6 +71,13 @@ public class ActiniumRt {
         LOG.warn("init: enabled={} downscale={}", RtConfig.enabled, RtConfig.downscale);
         if (e.getSide() == Side.CLIENT) {
             MinecraftForge.EVENT_BUS.register(new WorldRenderHook());
+            // 客户端命令 /actrt report 写出数值诊断，代替截图反馈。
+            try {
+                net.minecraftforge.client.ClientCommandHandler.instance
+                        .registerCommand(new RtReportCommand());
+            } catch (Throwable t) {
+                LOG.warn("report command unavailable: {}", t.toString());
+            }
             // 在 Actinium/Reese's Sodium Options 界面中加入 "Actinium RT" 页面。
             // 走反射调用，宿主缺少 embeddium API 时 mod 仍能启动。
             try {

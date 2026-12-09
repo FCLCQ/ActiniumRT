@@ -49,6 +49,11 @@ public final class RtPass {
     private static Object lastWorld;
 
     private static long perfBuildNs, perfNativeNs;
+    /** 最近一帧的场景构建与原生调用耗时（纳秒），不受 debugStats 影响。 */
+    public static long lastBuildNs, lastNativeNs;
+    /** rtSetLightGrid 的最近返回码与累计上传次数；-1 表示尚未调用。 */
+    public static int lastGridUploadRc = -1;
+    public static int gridUploads;
     private static int perfFrames;
 
     private RtPass() {}
@@ -139,7 +144,9 @@ public final class RtPass {
                     FloatBuffer grid = SceneGeometry.lightGrid();
                     if (grid != null) {
                         try {
-                            RtNative.rtSetLightGrid(grid, SceneGeometry.lightGridCellCount() + 8);
+                            lastGridUploadRc = RtNative.rtSetLightGrid(
+                                    grid, SceneGeometry.lightGridCellCount() + 8);
+                            gridUploads++;
                         } catch (Throwable t) {
                             // 旧版 .so 没有该符号：保持原有行为，下次构建再试。
                             SceneGeometry.markLightGridDirty();
@@ -158,6 +165,8 @@ public final class RtPass {
                         vpBuf, shadowCam, shadowOut, SceneLights.buffer(), SceneLights.count,
                         lightOut, SceneGeometry.staticRevision());
                 long t2 = System.nanoTime();
+                lastBuildNs = t1 - t0;
+                lastNativeNs = t2 - t1;
                 if (RtConfig.debugStats) {
                     perfBuildNs += t1 - t0;
                     perfNativeNs += t2 - t1;
@@ -215,6 +224,14 @@ public final class RtPass {
     }
 
     /** 清空加性光照贴图，避免残留光晕固定在屏幕上。 */
+    /** 一帧的规模与耗时摘要，供 /actrt report 使用。 */
+    public static String frameSummary() {
+        return String.format(java.util.Locale.US,
+                "buildMs=%.2f nativeMs=%.2f shadowTex=%dx%d frame=%d",
+                lastBuildNs / 1e6, lastNativeNs / 1e6,
+                lastShadowW, lastShadowH, rtFrame);
+    }
+
     private static void queueEmptyLight(int hw, int hh) {
         int n = hw * hh;
         if (neutralLight == null || neutralLight.length != n * 4) neutralLight = new byte[n * 4];

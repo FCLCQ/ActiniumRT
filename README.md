@@ -44,6 +44,29 @@ Java 8 时代的实现，产出字节码也面向 Java 8）。两者通过 `JAVA
 原生库只构建 `aarch64-linux-android`，需要 Android NDK 的 clang 链接器；`native/` 是 cargo
 workspace，`cargo check --workspace` 可在普通桌面环境验证两个 crate。
 
+## 反馈问题
+
+不用截图。在游戏里执行：
+
+```
+/actrt report
+```
+
+会把当前状态写成 `config/actrt-report.json`，内容全部是数字与枚举：
+
+| 字段 | 内容 |
+|---|---|
+| `capability` / `device` | 环境判定结果、GPU 型号、Vulkan 与驱动版本、光追扩展支持 |
+| `config` | 生效的配置快照 |
+| `scene` | 顶点数、静态版本号、光照网格格数、相机矩阵来源 |
+| `frame` | 上一帧的场景构建与原生调用耗时、阴影纹理尺寸 |
+| `shadowStats` | 可见度缓冲区的均值、最小值、暗像素占比与八段直方图 |
+| `lightStats` | 点光源缓冲区的均值、最大值、有光像素占比 |
+| `depth` | Iris 深度纹理编号、投影 near/far |
+| `native` | 原生库加载状态、光照网格上传返回码与次数 |
+
+配合 logcat 里 `ActiniumRT` 标签的日志，足以定位大部分渲染问题，且不依赖对画面的主观描述。
+
 ## 调试日志
 
 原生侧默认只写 logcat（标签 `ActiniumRT`），不会在游戏目录生成文件。需要留存时设置环境变量
