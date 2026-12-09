@@ -43,6 +43,18 @@ cargo check --workspace --manifest-path native/Cargo.toml
 改 Rust 的 PR 必须同时更新仓库里的 `.so`（由 CI 产出并提交到 release 分支），否则 Java 侧
 拿到的是旧内核。只改注释和 shader 也要说明是否重新编译。
 
+## CI 检查什么
+
+`.github/workflows/build.yml` 有三个 job：
+
+| job | 触发 | 内容 |
+|---|---|---|
+| `native-check` | 每次 push 与 PR | `cargo check` 两个目标（host、`aarch64-linux-android`）、编译全部 shader、校验内置两个 `.so` 是 aarch64 ELF、跑 JNI 符号检查 |
+| `mod-build` | 每次 push 与 PR，依赖 `native-check` | JDK 25 跑 `./gradlew build checkJniBoundary`、校验 jar 布局与 `mcmod.info`、校验 Gradle/`@Mod`/`mcmod.info` 三处版本一致、上传 jar |
+| `native-build` | 只在 push 到 main 与手动触发 | 用 runner 自带的 NDK 真正产出两个 `.so` 并作为工件上传 |
+
+PR 只需要过前两个 job，不需要装 Rust 或 NDK。`native-build` 只在合并后跑，产物是发布时替换进 jar 的原生库。
+
 ## 边界规则
 
 1. `fw.*` 不得引用 `com.example.actrt.*`。框架要能被抽走单独使用。
