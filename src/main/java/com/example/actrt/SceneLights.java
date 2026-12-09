@@ -14,7 +14,8 @@ import java.nio.FloatBuffer;
  * 光追通道使用的附近点光源：玩家周围的发光方块，以及任一只手持有的
  * 光源（火把、灯笼、荧石等）。
  *
- * <p>每个光源的布局：{@code x, y, z, radius, r, g, b, intensity}。
+ * <p>每个光源的布局：{@code x, y, z, signedRadius, r, g, b, intensity}。
+ * 半径幅值表示光照范围；正号表示方块光源，负号表示手持或掉落物光源。
  */
 public final class SceneLights {
     public static final int MAX_LIGHTS = 8;
@@ -35,6 +36,7 @@ public final class SceneLights {
     private static double px, py, pz;
     private static int logCounter;
     private static final java.util.List<float[]> FRAME_LIGHTS = new java.util.ArrayList<float[]>();
+    private static final java.util.List<float[]> CANDIDATES = new java.util.ArrayList<float[]>();
 
     private SceneLights() {}
 
@@ -112,6 +114,7 @@ public final class SceneLights {
         }
         float strength = RtConfig.lightStrength / 100.0f;
         double eyeY = player.posY + player.getEyeHeight();
+        CANDIDATES.clear();
         if (RtConfig.heldLight) {
             addHeld(player, player.getHeldItemMainhand(), eyeY, strength, 1.0);
             addHeld(player, player.getHeldItemOffhand(), eyeY, strength, -1.0);
@@ -120,19 +123,35 @@ public final class SceneLights {
             float t = Math.min(1.0f, blev[i] / 15.0f);
             float radius = 3.5f + blev[i] * 0.7f;
             float intensity = (0.35f + 0.65f * t) * t * strength;
-            add(bx[i] + 0.5, by[i] + 0.5, bz[i] + 0.5, radius, br[i], bg[i], bb[i], intensity);
+            offer(bx[i] + 0.5, by[i] + 0.5, bz[i] + 0.5, radius, br[i], bg[i], bb[i], intensity);
         }
         for (int i = 0; i < FRAME_LIGHTS.size(); i++) {
             float[] l = FRAME_LIGHTS.get(i);
             float t = Math.min(1.0f, l[3] / 15.0f);
-            add(l[0], l[1], l[2], 4.0f + l[3] * 0.75f, l[4], l[5], l[6],
+            offer(l[0], l[1], l[2], -(4.0f + l[3] * 0.75f), l[4], l[5], l[6],
                     (0.35f + 0.65f * t) * t * strength);
+        }
+        // The shader spends its four per-pixel occlusion rays on the first four lights.
+        // Rank candidates by their estimated contribution at the player so distant, dim
+        // lights cannot evict a nearby bright light or leave it without an occlusion ray.
+        final double ex = player.posX, ey = eyeY, ez = player.posZ;
+        java.util.Collections.sort(CANDIDATES, new java.util.Comparator<float[]>() {
+            @Override
+            public int compare(float[] a, float[] b) {
+                return Float.compare(score(b, ex, ey, ez), score(a, ex, ey, ez));
+            }
+        });
+        for (int i = 0; i < CANDIDATES.size() && count < MAX_LIGHTS; i++) {
+            float[] l = CANDIDATES.get(i);
+            BUFFER.put(l[0]).put(l[1]).put(l[2]).put(l[3]);
+            BUFFER.put(l[4]).put(l[5]).put(l[6]).put(l[7]);
+            count++;
         }
         BUFFER.flip();
         if (RtConfig.debugStats && (logCounter++ % 120) == 0) {
             String first = count == 0 ? "-" : String.format(java.util.Locale.US,
                     "(%.2f,%.2f,%.2f) r=%.1f rgb=(%.2f,%.2f,%.2f) i=%.2f",
-                    BUFFER.get(0), BUFFER.get(1), BUFFER.get(2), BUFFER.get(3),
+                    BUFFER.get(0), BUFFER.get(1), BUFFER.get(2), Math.abs(BUFFER.get(3)),
                     BUFFER.get(4), BUFFER.get(5), BUFFER.get(6), BUFFER.get(7));
             System.out.println("[ActiniumRT] lights: count=" + count + " blockLights=" + blocks
                     + " first=" + first
@@ -164,16 +183,24 @@ public final class SceneLights {
 
         float[] c = colorFor(block);
         float t = Math.min(1.0f, level / 15.0f);
-        add(x, y, z, 4.0f + level * 0.75f, c[0], c[1], c[2],
+        // A hand or dropped item can be inside a chest or wall. A negative radius tells
+        // the shader not to exempt a whole block around these non-block light sources.
+        offer(x, y, z, -(4.0f + level * 0.75f), c[0], c[1], c[2],
                 (0.4f + 0.6f * t) * t * strength);
     }
 
-    private static void add(double x, double y, double z, float radius,
-                            float r, float g, float b, float intensity) {
-        if (count >= MAX_LIGHTS) return;
-        BUFFER.put((float) x).put((float) y).put((float) z).put(radius);
-        BUFFER.put(r).put(g).put(b).put(intensity);
-        count++;
+    /** Estimated contribution at the player: intensity with the shader's squared falloff. */
+    private static float score(float[] l, double px, double py, double pz) {
+        double dx = l[0] - px, dy = l[1] - py, dz = l[2] - pz;
+        float dist = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
+        float att = Math.max(0.0f, 1.0f - dist / Math.abs(l[3]));
+        return l[7] * att * att;
+    }
+
+    private static void offer(double x, double y, double z, float radius,
+                              float r, float g, float b, float intensity) {
+        if (intensity <= 0.0f || radius == 0.0f) return;
+        CANDIDATES.add(new float[]{(float) x, (float) y, (float) z, radius, r, g, b, intensity});
     }
 
     private static float[] colorFor(Block block) {

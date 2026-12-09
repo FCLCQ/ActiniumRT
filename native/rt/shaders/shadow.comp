@@ -176,12 +176,16 @@ void main() {
                 vec4 lp = lb.lights[i * 2];
                 vec4 lc = lb.lights[i * 2 + 1];
                 if (lc.w <= 0.0) continue;
+                // Radius magnitude is the range. Its sign records the source kind:
+                // positive = emissive block, negative = held or dropped item.
+                bool blockLight = lp.w > 0.0;
+                float lradius = abs(lp.w);
                 vec3 dl = lp.xyz - hitPos;
                 float dist = length(dl);
-                if (dist < 1e-3 || dist >= lp.w) continue;
+                if (dist < 1e-3 || dist >= lradius) continue;
                 vec3 L = dl / dist;
                 float ndl = max(dot(nrm, L), 0.0);
-                float att = 1.0 - dist / lp.w;
+                float att = 1.0 - dist / lradius;
                 att *= att;
                 float shade = 1.0;
                 // hard shadow from the point light; cap the per-pixel ray count for cost.
@@ -201,16 +205,17 @@ void main() {
                     if (rayQueryGetIntersectionTypeEXT(rql, true)
                             != gl_RayQueryCommittedIntersectionNoneEXT) {
                         float t = rayQueryGetIntersectionTEXT(rql, true);
-                        // A block light sits at its block's centre, so its own 1x1x1 block
-                        // has corners 0.87 away from the light: a fixed 0.6 ignore radius
-                        // lets those corners cast an X-shaped self shadow. Ignore every hit
-                        // that lands inside the light's own block. Use the actual intersection
-                        // point (not the shading point) - the shading point is on the ground
-                        // and can never be inside the light's block.
+                        // Only an emissive block gets an exemption for its own grid cell.
+                        // Held lights and dropped items can be inside a chest or wall, so
+                        // exempting a whole cell around them makes that occluder transparent.
+                        // Once self-occlusion is handled explicitly, the old generic 0.6
+                        // ignore radius is unnecessary and would also hide adjacent blocks.
                         vec3 shadowHit = shadowOrigin + L * t;
-                        bool insideSelf = all(greaterThan(shadowHit, lp.xyz - vec3(0.52)))
-                                && all(lessThan(shadowHit, lp.xyz + vec3(0.52)));
-                        float selfIgnore = insideSelf ? 1.0 : 0.6;
+                        vec3 blockMin = floor(lp.xyz);
+                        bool insideSelf = blockLight
+                                && all(greaterThanEqual(shadowHit, blockMin - vec3(0.02)))
+                                && all(lessThan(shadowHit, blockMin + vec3(1.02)));
+                        float selfIgnore = insideSelf ? 1.0 : 0.02;
                         if (t < dist - selfIgnore) shade = 0.0;
                     }
                 }
