@@ -1,0 +1,16 @@
+[package]
+name = "actfx-native"
+version = "0.5.0"
+edition = "2021"
+
+[dependencies]
+ash = "0.38.0"
+
+[lib]
+name = "actfx"
+crate-type = ["cdylib"]
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+strip = true

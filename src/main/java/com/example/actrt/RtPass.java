@@ -1,0 +1,220 @@
+package com.example.actrt;
+
+import net.minecraft.client.Minecraft;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+import org.lwjgl.BufferUtils;
+
+import java.nio.ByteBuffer;
+import java.nio.FloatBuffer;
+import java.util.Arrays;
+
+/**
+ * 每帧的 ray_query 通道。
+ *
+ * <p>为相机周围的方块与实体构建三角面片场景，
+ * 在原生后端追踪主射线与阴影射线，
+ * 并把得到的可见性缓冲排入合成队列。
+ * 该流程不需要 Actinium 的世界深度：主射线自行重建可见性。
+ */
+public final class RtPass {
+    private static final Logger LOG = LogManager.getLogger("ActiniumRT");
+
+    /** 上一次的可见性缓冲（RGBA，255 = 完全受光）及其在阴影通道下的像素尺寸。 */
+    public static byte[] lastShadow;
+    public static int lastShadowW, lastShadowH;
+
+    private static FloatBuffer shadowDepthDummy;
+    private static FloatBuffer shadowCam;
+    private static ByteBuffer shadowOut;
+    private static ByteBuffer lightOut;
+    private static FloatBuffer vpBuf;
+
+    private static boolean shadowFailLogged;
+    private static boolean sceneLogged;
+    private static boolean modelDiagDone;
+    private static boolean nativeLogged;
+    private static boolean failedOnce;
+
+    private static int lastCamSig;
+    private static int rtFrame;
+    private static int lightLog;
+    private static int depthLog;
+    private static int worldGrace;
+
+    private static byte[] neutral;
+    private static byte[] neutralLight;
+    private static byte[] rgbaBuf;
+    private static byte[] lightBuf;
+    private static Object lastWorld;
+
+    private static long perfBuildNs, perfNativeNs;
+    private static int perfFrames;
+
+    private RtPass() {}
+
+    /** 每帧由 GUI 阶段（RenderGameOverlayEvent.Pre）调用一次。 */
+    public static void renderShadowNow() {
+        if (!RtConfig.enabled || !RtConfig.compositeDebug) return;
+        if (!RtNative.isAvailable()) return;
+        if (!RtCapability.nativeUsable()) return;
+        Minecraft mc = Minecraft.getMinecraft();
+        if (mc.world == null || mc.player == null) return;
+        if (mc.world != lastWorld) {
+            lastWorld = mc.world;
+            worldGrace = 30;
+            lastShadow = null;
+            LightComposite.reset();
+            SceneGeometry.resetCache();
+        }
+        if (mc.currentScreen instanceof net.minecraft.client.gui.GuiDownloadTerrain) {
+            worldGrace = Math.max(worldGrace, 10);
+            return;
+        }
+        if (worldGrace > 0) {
+            worldGrace--;
+            return;
+        }
+        int w = mc.displayWidth, h = mc.displayHeight;
+        if (w <= 0 || h <= 0) return;
+        int d = Math.max(1, RtConfig.downscale);
+        int hw = Math.max(1, w / d), hh = Math.max(1, h / d);
+        int n = hw * hh;
+        try {
+            if (shadowOut == null || shadowOut.capacity() < n * 4) {
+                shadowDepthDummy = BufferUtils.createFloatBuffer(n);
+                shadowCam = BufferUtils.createFloatBuffer(24);
+                shadowOut = BufferUtils.createByteBuffer(n * 4);
+                lightOut = BufferUtils.createByteBuffer(n * 4);
+            }
+            shadowDepthDummy.clear(); // 填零：着色器自行追踪主射线
+            float[] cam = SceneInput.camera(mc);
+            if (!RtConfig.sunShadows) {
+                cam[23] = 0.0f; // 关闭太阳/月亮阴影；AO 与点光源仍然工作
+            }
+            shadowCam.clear();
+            shadowCam.put(cam);
+            shadowCam.flip();
+            int camSig = 1;
+            for (int i = 0; i < 19; i++) camSig = camSig * 31 + Float.floatToIntBits(cam[i]);
+            boolean sameCam = camSig == lastCamSig;
+            lastCamSig = camSig;
+            rtFrame++;
+            // 即使没有太阳/AO，动态点光源也需要追踪；否则夜里关掉 AO 后，
+            // 上一帧的光照贴图会冻结在屏幕上。
+            SceneLights.build(mc.player, mc.getRenderPartialTicks());
+            boolean anyLight = RtConfig.dynamicLights && RtConfig.lightStrength > 0
+                    && SceneLights.count > 0;
+            if (cam[23] <= 0.001f && RtConfig.aoStrength <= 0 && !anyLight) {
+                // 无太阳、无 AO、无光源：没有可追踪的内容，合成保持中性
+                if (lastShadow != neutral || lastShadowW != hw || lastShadowH != hh) {
+                    if (neutral == null || neutral.length != n * 4) neutral = new byte[n * 4];
+                    Arrays.fill(neutral, (byte) 255);
+                    lastShadow = neutral;
+                    lastShadowW = hw;
+                    lastShadowH = hh;
+                }
+                queueEmptyLight(hw, hh);
+                return;
+            }
+            // 相机静止时每隔一帧追踪一次，其余帧复用上一张贴图
+            if (sameCam && (rtFrame & 1) == 1) return;
+            if (vpBuf == null) vpBuf = BufferUtils.createFloatBuffer(16);
+            vpBuf.clear();
+            vpBuf.put(SceneInput.lastVP);
+            vpBuf.flip();
+            int rc;
+            {
+                long t0 = System.nanoTime();
+                FloatBuffer verts = SceneGeometry.build(mc);
+                long t1 = System.nanoTime();
+                if (!sceneLogged) {
+                    sceneLogged = true;
+                    System.out.println("[ActiniumRT] scene(models): vertices=" + SceneGeometry.vertexCount
+                            + " thirdPerson=" + mc.gameSettings.thirdPersonView);
+                }
+                if (SceneGeometry.vertexCount <= 0) return;
+                shadowOut.clear();
+                lightOut.clear();
+                rc = RtNative.rtShadowWorldTri(hw, hh, shadowDepthDummy, verts,
+                        SceneGeometry.vertexCount, SceneGeometry.transVertices,
+                        SceneGeometry.transVertexCount, SceneGeometry.dynVertices,
+                        SceneGeometry.dynVertexCount, SceneGeometry.shadowVertices,
+                        SceneGeometry.shadowVertexCount, RtConfig.aoStrength,
+                        RtConfig.aoSamples | (RtConfig.lightShadows ? 0x100 : 0)
+                                | (mc.gameSettings.thirdPersonView != 0 ? 0x200 : 0),
+                        vpBuf, shadowCam, shadowOut, SceneLights.buffer(), SceneLights.count,
+                        lightOut, SceneGeometry.staticRevision());
+                long t2 = System.nanoTime();
+                if (RtConfig.debugStats) {
+                    perfBuildNs += t1 - t0;
+                    perfNativeNs += t2 - t1;
+                    perfFrames++;
+                    if (perfFrames >= 60) {
+                        System.out.println("[ActiniumRT] perf: build="
+                                + String.format("%.2f", perfBuildNs / 1e6 / perfFrames)
+                                + "ms native=" + String.format("%.2f", perfNativeNs / 1e6 / perfFrames)
+                                + "ms " + hw + "x" + hh);
+                        perfBuildNs = 0;
+                        perfNativeNs = 0;
+                        perfFrames = 0;
+                    }
+                }
+            }
+            if (rc != 0) {
+                if (!shadowFailLogged) {
+                    shadowFailLogged = true;
+                    System.out.println("[ActiniumRT] rtShadowWorld rc=" + rc);
+                }
+                RtCapability.reportNativeRc(rc);
+                return;
+            }
+            if (rgbaBuf == null || rgbaBuf.length != n * 4) rgbaBuf = new byte[n * 4];
+            byte[] rgba = rgbaBuf;
+            shadowOut.get(rgba);
+            if (lightOut != null) {
+                if (lightBuf == null || lightBuf.length != n * 4) lightBuf = new byte[n * 4];
+                byte[] lightRgba = lightBuf;
+                lightOut.get(lightRgba);
+                if (RtConfig.debugStats && (lightLog++ % 120) == 0) {
+                    int max = 0, nz = 0;
+                    for (int i = 0; i < n; i++) {
+                        int v = Math.max(lightRgba[i * 4] & 0xFF,
+                                Math.max(lightRgba[i * 4 + 1] & 0xFF, lightRgba[i * 4 + 2] & 0xFF));
+                        if (v > max) max = v;
+                        if (v > 8) nz++;
+                    }
+                    System.out.println("[ActiniumRT] light px: max=" + max + " lit=" + nz + "/" + n
+                            + " lights=" + SceneLights.count);
+                }
+                LightComposite.queue(hw, hh, lightRgba);
+            }
+            lastShadow = rgba;
+            lastShadowW = hw;
+            lastShadowH = hh;
+            if (!nativeLogged) {
+                nativeLogged = true;
+                System.out.println("[ActiniumRT] primary-ray shadow active " + hw + "x" + hh
+                        + " cam=" + SceneInput.matrixSource);
+            }
+        } catch (Throwable t) {
+            once("renderShadowNow failed: " + t);
+        }
+    }
+
+    /** 清空加性光照贴图，避免残留光晕固定在屏幕上。 */
+    private static void queueEmptyLight(int hw, int hh) {
+        int n = hw * hh;
+        if (neutralLight == null || neutralLight.length != n * 4) neutralLight = new byte[n * 4];
+        java.util.Arrays.fill(neutralLight, (byte) 0);
+        for (int i = 3; i < neutralLight.length; i += 4) neutralLight[i] = (byte) 255;
+        LightComposite.queue(hw, hh, neutralLight);
+    }
+
+    private static void once(String msg) {
+        if (failedOnce) return;
+        failedOnce = true;
+        LOG.warn(msg);
+        System.out.println("[ActiniumRT] " + msg);
+    }
+}

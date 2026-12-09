@@ -1,0 +1,49 @@
+plugins {
+    id 'java'
+    id 'top.outlands.unimined' version '1.4.48'
+}
+
+group = 'dev.actrt'
+version = '0.1.0'
+base { archivesName = 'actrt' }
+
+unimined.minecraft {
+    version '1.12.2'
+    mappings { mcp 'stable', '39-1.12' }
+    outlands { loader '2026.12.05' }
+    defaultRemapJar = true
+}
+
+// 框架（fw.* 包）是独立源码树，有自己的打包边界：不得引用光追本体。这样框架既能被抽取到
+// 其他模组，又能与本体一起编译、重映射并打包成同一个 jar。
+sourceSets {
+    main {
+        java { srcDir 'src/framework/java' }
+    }
+}
+
+dependencies {
+    // Actinium 只在运行时需要：选项页通过反射调用它内置的 Embeddium API，构建期不需要它的 jar。
+    compileOnly 'org.lwjgl:lwjgl:3.4.3'
+    compileOnly 'org.lwjgl:lwjgl-opengl:3.4.3'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.release = 8
+    options.encoding = 'UTF-8'
+}
+
+processResources {
+    inputs.property 'version', version
+    filesMatching('mcmod.info') {
+        expand 'version': version, 'mcversion': '1.12.2', 'modid': 'actrt', 'name': 'ActiniumRT'
+    }
+}
+
+// 守住 JNI 边界：Java 的 native 声明与已发布 .so 导出的符号必须一致。故意不挂进 check，
+// 这样没装 python3 的机器照样能构建；CI 单独运行它。
+tasks.register('checkJniBoundary', Exec) {
+    group = 'verification'
+    description = 'Compares Java native declarations with the exported .so symbols.'
+    commandLine 'python3', 'scripts/check-jni.py'
+}

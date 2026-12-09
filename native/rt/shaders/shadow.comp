@@ -1,0 +1,241 @@
+#version 460 core
+#extension GL_EXT_ray_query : enable
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform accelerationStructureEXT tlas;
+layout(binding = 1) buffer DepthBuf { float depth[]; } d;   // unused (kept for layout compat)
+layout(binding = 2) buffer OutBuf { vec2 visOut[]; } o;   // x = visibility, y = window depth of the RT hit
+layout(binding = 3) readonly buffer OpaqueVerts { float ov[]; } ovb;  // triangle soup, 9 floats/tri
+layout(binding = 4) readonly buffer TransVerts { float tv[]; } tvb;
+layout(binding = 5) readonly buffer DynVerts { float dv[]; } dvb;
+layout(binding = 11) readonly buffer ShadowVerts { float sv[]; } svb;
+layout(binding = 6) buffer HistBuf { vec4 hist[]; } hb;
+layout(binding = 7) readonly buffer PrevVPBuf { mat4 prevVP; } pv;
+// point lights: even entries = (position.xyz, radius), odd entries = (color.rgb, intensity)
+layout(binding = 8) readonly buffer LightBuf { vec4 lights[]; } lb;
+// packed additive light output (RGBA8 in one uint, little endian)
+layout(binding = 9) writeonly buffer LightOut { uint lightOut[]; } lo;
+layout(binding = 10) readonly buffer CurVP { mat4 vp; } cvp;
+
+layout(push_constant) uniform PC {
+    mat4 invVP;
+    vec4 camPos;
+    vec4 sunDir;   // xyz = direction towards the sun, w = strength (0 at night)
+    ivec4 size;    // xy = resolution, z = soft shadow samples, w = AO strength * 1000 (0 = off)
+    uvec4 extra;   // x = AO ray count, y = history blend * 1000, z = frame, w = light count
+} pc;
+
+uint hashU(uint x) {
+    x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16;
+    return x;
+}
+float hashF(uint x) { return float(hashU(x) & 0xFFFFFFu) / 16777216.0; }
+
+uint packLight(vec3 c) {
+    uvec3 v = uvec3(clamp(c, 0.0, 1.0) * 255.0 + 0.5);
+    return v.r | (v.g << 8) | (v.b << 16) | (255u << 24);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.size.x || p.y >= pc.size.y) return;
+
+    vec2 uv = (vec2(p) + 0.5) / vec2(pc.size.xy);
+    vec2 ndc = uv * 2.0 - 1.0;
+
+    vec4 farH = pc.invVP * vec4(ndc, 1.0, 1.0);
+    vec3 origin = pc.camPos.xyz;
+    vec3 dir = normalize(farH.xyz / farH.w - origin);
+
+    float vis = 1.0;
+    float winZ = 1.0;
+    float strength = clamp(pc.sunDir.w, 0.0, 1.0);
+    vec3 nrm = vec3(0.0, 1.0, 0.0);
+    bool hasNormal = false;
+    vec3 light = vec3(0.0);
+
+    rayQueryEXT rq;
+    // Third person: the local player body lives in the shadow-only layer (0x04) so the
+    // held light cannot hit it; the primary ray must still see it, otherwise the body
+    // would receive no RT shading at all.
+    uint primaryMask = (pc.extra.x & 0x200u) != 0u ? 0x07u : 0x03u;
+    rayQueryInitializeEXT(rq, tlas, 0, primaryMask, origin, 0.05, dir, 1024.0);
+    while (rayQueryProceedEXT(rq)) {}
+
+    vec3 hitPos = origin;
+    bool hasHit = rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+    if (hasHit) {
+        hitPos = origin + dir * rayQueryGetIntersectionTEXT(rq, true);
+        vec4 clip = cvp.vp * vec4(hitPos, 1.0);
+        if (clip.w > 1e-6) {
+            winZ = clamp((clip.z / clip.w) * 0.5 + 0.5, 0.0, 1.0);
+        }
+
+        // hit triangle normal (static / translucent / dynamic instances)
+        int prim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+        int inst = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+        int b = prim * 9;
+        vec3 v0, v1, v2;
+        if (inst == 0) {
+            v0 = vec3(ovb.ov[b], ovb.ov[b + 1], ovb.ov[b + 2]);
+            v1 = vec3(ovb.ov[b + 3], ovb.ov[b + 4], ovb.ov[b + 5]);
+            v2 = vec3(ovb.ov[b + 6], ovb.ov[b + 7], ovb.ov[b + 8]);
+        } else if (inst == 1) {
+            v0 = vec3(tvb.tv[b], tvb.tv[b + 1], tvb.tv[b + 2]);
+            v1 = vec3(tvb.tv[b + 3], tvb.tv[b + 4], tvb.tv[b + 5]);
+            v2 = vec3(tvb.tv[b + 6], tvb.tv[b + 7], tvb.tv[b + 8]);
+        } else if (inst == 2) {
+            v0 = vec3(dvb.dv[b], dvb.dv[b + 1], dvb.dv[b + 2]);
+            v1 = vec3(dvb.dv[b + 3], dvb.dv[b + 4], dvb.dv[b + 5]);
+            v2 = vec3(dvb.dv[b + 6], dvb.dv[b + 7], dvb.dv[b + 8]);
+        } else {
+            // The third-person player body lives in the shadow-only slot (custom index 3);
+            // its vertices are in binding 11, not in the dynamic buffer.
+            v0 = vec3(svb.sv[b], svb.sv[b + 1], svb.sv[b + 2]);
+            v1 = vec3(svb.sv[b + 3], svb.sv[b + 4], svb.sv[b + 5]);
+            v2 = vec3(svb.sv[b + 6], svb.sv[b + 7], svb.sv[b + 8]);
+        }
+        vec3 cr = cross(v1 - v0, v2 - v0);
+        float cl = length(cr);
+        if (cl >= 1e-6) {
+            nrm = cr / cl;
+            if (dot(nrm, dir) > 0.0) nrm = -nrm;
+            hasNormal = true;
+        }
+
+        // ---- RTAO: only on static blocks (no self-AO on player/entities) ----
+        if (hasNormal && pc.size.w > 0 && inst == 0) {
+            vec3 n = nrm;
+            vec3 up2 = abs(n.y) > 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
+            vec3 a1 = normalize(cross(n, up2));
+            vec3 a2 = cross(n, a1);
+            uint seed = uint(p.x) * 1973u + uint(p.y) * 9277u + 17u + pc.extra.z * 2654435761u;
+            // low 8 bits = AO ray count (bit 8 carries the point-light shadow flag)
+            int aos = clamp(int(pc.extra.x & 0xFFu), 1, 8);
+            int aoHits = 0;
+            for (int k = 0; k < aos; k++) {
+                float r1 = hashF(seed + uint(k) * 2654435761u);
+                float r2 = hashF(seed + uint(k) * 40503u + 12345u);
+                float phi = 6.2831853 * r1;
+                float st = sqrt(r2);
+                float ct = sqrt(max(0.0, 1.0 - r2));
+                vec3 d = normalize(a1 * (cos(phi) * st) + a2 * (sin(phi) * st) + n * ct);
+                rayQueryEXT rq3;
+                // AO rays ignore the first-person shadow-only body/held item (0x04):
+                // otherwise your own body darkens the ground right under your feet even
+                // when there is no light source at all.
+                rayQueryInitializeEXT(rq3, tlas, gl_RayFlagsTerminateOnFirstHitEXT, 0x01,
+                                      hitPos + n * 0.03, 0.01, d, 3.0);
+                while (rayQueryProceedEXT(rq3)) {}
+                if (rayQueryGetIntersectionTypeEXT(rq3, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+                    aoHits++;
+                }
+            }
+            vis *= 1.0 - (float(pc.size.w) / 1000.0) * (float(aoHits) / float(aos));
+        }
+
+        // ---- sun soft shadow ----
+        if (strength > 0.001) {
+            vec3 s = normalize(pc.sunDir.xyz);
+            vec3 up = abs(s.y) > 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
+            vec3 t1 = normalize(cross(s, up));
+            vec3 t2 = cross(s, t1);
+            uint h = uint(p.x) * 1973u + uint(p.y) * 9277u + pc.extra.z * 2246822519u;
+            float ang = float(h & 1023u) / 1024.0 * 6.2831853;
+            float ca = cos(ang), sa = sin(ang);
+
+            int samples = clamp(pc.size.z, 1, 8);
+            int hits = 0;
+            const float radius = 0.012;
+            for (int k = 0; k < samples; k++) {
+                float fk = float(k);
+                vec2 koff = vec2(cos(fk * 2.39996), sin(fk * 2.39996)) * 0.65;
+                vec2 o2 = vec2(koff.x * ca - koff.y * sa, koff.x * sa + koff.y * ca);
+                vec3 sd = normalize(s + (t1 * o2.x + t2 * o2.y) * radius);
+                rayQueryEXT rq2;
+                rayQueryInitializeEXT(rq2, tlas, gl_RayFlagsTerminateOnFirstHitEXT, 0x05,
+                                      hitPos + s * 0.02, 0.01, sd, 256.0);
+                while (rayQueryProceedEXT(rq2)) {}
+                if (rayQueryGetIntersectionTypeEXT(rq2, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+                    hits++;
+                }
+            }
+            if (hits > 0) {
+                vis *= 1.0 - strength * (float(hits) / float(samples));
+                vis = max(vis, 0.35);
+            }
+        }
+
+        // ---- dynamic point lights: direct lighting + ray-query occlusion ----
+        int lcount = int(pc.extra.w);
+        bool lightShadowsOn = (pc.extra.x & 0x100u) != 0u;
+        if (hasNormal && lcount > 0) {
+            int shadowRays = 0;
+            for (int i = 0; i < lcount; i++) {
+                vec4 lp = lb.lights[i * 2];
+                vec4 lc = lb.lights[i * 2 + 1];
+                if (lc.w <= 0.0) continue;
+                vec3 dl = lp.xyz - hitPos;
+                float dist = length(dl);
+                if (dist < 1e-3 || dist >= lp.w) continue;
+                vec3 L = dl / dist;
+                float ndl = max(dot(nrm, L), 0.0);
+                float att = 1.0 - dist / lp.w;
+                att *= att;
+                float shade = 1.0;
+                // hard shadow from the point light; cap the per-pixel ray count for cost.
+                // Hits closer than 0.6 blocks to the light are ignored so the light's own
+                // block (glowstone/torch) does not occlude its light.
+                if (shadowRays < 4 && lightShadowsOn) {
+                    shadowRays++;
+                    rayQueryEXT rql;
+                    // mask 0x01: only real world geometry (static blocks/plants + third-person
+                    // entities). The first-person shadow-only body/held item (0x04) must not
+                    // block the player's own held light, otherwise it looks like a 3D shadow
+                    // of the player hovering next to the light.
+                    vec3 shadowOrigin = hitPos + nrm * 0.03;
+                    rayQueryInitializeEXT(rql, tlas, gl_RayFlagsTerminateOnFirstHitEXT, 0x01,
+                                          shadowOrigin, 0.01, L, max(0.05, dist - 0.02));
+                    while (rayQueryProceedEXT(rql)) {}
+                    if (rayQueryGetIntersectionTypeEXT(rql, true)
+                            != gl_RayQueryCommittedIntersectionNoneEXT) {
+                        float t = rayQueryGetIntersectionTEXT(rql, true);
+                        // A block light sits at its block's centre, so its own 1x1x1 block
+                        // has corners 0.87 away from the light: a fixed 0.6 ignore radius
+                        // lets those corners cast an X-shaped self shadow. Ignore every hit
+                        // that lands inside the light's own block. Use the actual intersection
+                        // point (not the shading point) - the shading point is on the ground
+                        // and can never be inside the light's block.
+                        vec3 shadowHit = shadowOrigin + L * t;
+                        bool insideSelf = all(greaterThan(shadowHit, lp.xyz - vec3(0.52)))
+                                && all(lessThan(shadowHit, lp.xyz + vec3(0.52)));
+                        float selfIgnore = insideSelf ? 1.0 : 0.6;
+                        if (t < dist - selfIgnore) shade = 0.0;
+                    }
+                }
+                light += lc.rgb * (ndl * att * lc.w * shade);
+            }
+        }
+    }
+
+    uint oi = uint(p.y) * uint(pc.size.x) + uint(p.x);
+    float blend = clamp(float(pc.extra.y) / 1000.0, 0.0, 0.95);
+    float acc = vis;
+    if (hasHit && blend > 0.001) {
+        // reproject the current hit position into the previous frame
+        vec4 pc4 = pv.prevVP * vec4(hitPos, 1.0);
+        if (pc4.w > 1e-6) {
+            vec2 puv = pc4.xy / pc4.w * 0.5 + 0.5;
+            if (puv.x >= 0.0 && puv.x <= 1.0 && puv.y >= 0.0 && puv.y <= 1.0) {
+                ivec2 pp = clamp(ivec2(puv * vec2(pc.size.xy)), ivec2(0), ivec2(pc.size.x - 1, pc.size.y - 1));
+                uint hi = uint(pp.y) * uint(pc.size.x) + uint(pp.x);
+                float hval = hb.hist[hi].x;
+                if (abs(hval - vis) <= 0.5) acc = mix(vis, hval, blend);
+            }
+        }
+    }
+    hb.hist[oi] = vec4(acc, 0.0, 0.0, 1.0);
+    o.visOut[oi] = vec2(acc, winZ);
+    lo.lightOut[oi] = packLight(light);
+}

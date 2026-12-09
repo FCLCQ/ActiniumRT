@@ -1,0 +1,198 @@
+package com.example.actrt;
+
+import net.minecraft.block.Block;
+import net.minecraft.block.state.IBlockState;
+import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.item.ItemBlock;
+import net.minecraft.item.ItemStack;
+import net.minecraft.util.math.BlockPos;
+import org.lwjgl.BufferUtils;
+
+import java.nio.FloatBuffer;
+
+/**
+ * 光追通道使用的附近点光源：玩家周围的发光方块，以及任一只手持有的
+ * 光源（火把、灯笼、荧石等）。
+ *
+ * <p>每个光源的布局：{@code x, y, z, radius, r, g, b, intensity}。
+ */
+public final class SceneLights {
+    public static final int MAX_LIGHTS = 8;
+    private static final int MAX_BLOCKS = 4;
+
+    private static final FloatBuffer BUFFER = BufferUtils.createFloatBuffer(MAX_LIGHTS * 8);
+    public static int count = 0;
+
+    private static final int[] bx = new int[MAX_BLOCKS];
+    private static final int[] by = new int[MAX_BLOCKS];
+    private static final int[] bz = new int[MAX_BLOCKS];
+    private static final int[] blev = new int[MAX_BLOCKS];
+    private static final float[] br = new float[MAX_BLOCKS];
+    private static final float[] bg = new float[MAX_BLOCKS];
+    private static final float[] bb = new float[MAX_BLOCKS];
+    private static final float[] bdist = new float[MAX_BLOCKS];
+    private static int blocks = 0;
+    private static double px, py, pz;
+    private static int logCounter;
+    private static final java.util.List<float[]> FRAME_LIGHTS = new java.util.ArrayList<float[]>();
+
+    private SceneLights() {}
+
+    public static void resetBlocks() {
+        blocks = 0;
+    }
+
+    /** 每帧在场景（实体部分）重建之前调用一次。 */
+    public static void beginFrame() {
+        FRAME_LIGHTS.clear();
+    }
+
+    /** 掉落在地上、本身会发光的物品（火把、荧石等）。 */
+    public static void offerItemEntity(net.minecraft.entity.item.EntityItem item) {
+        if (!RtConfig.dynamicLights || !RtConfig.itemLight || item == null
+                || FRAME_LIGHTS.size() >= 6) return;
+        ItemStack st = item.getItem();
+        if (st == null || st.isEmpty() || !(st.getItem() instanceof ItemBlock)) return;
+        Block block = ((ItemBlock) st.getItem()).getBlock();
+        int level = block.getDefaultState().getLightValue();
+        if (level <= 0) return;
+        float[] c = colorFor(block);
+        FRAME_LIGHTS.add(new float[]{(float) item.posX, (float) item.posY + 0.25f, (float) item.posZ,
+                level, c[0], c[1], c[2]});
+    }
+
+    public static void setPlayer(double x, double y, double z) {
+        px = x;
+        py = y;
+        pz = z;
+    }
+
+    /** 静态方块几何重建时（方块集合发生变化）调用。 */
+    public static void offerBlock(IBlockState state, BlockPos pos) {
+        if (!RtConfig.dynamicLights || state == null) return;
+        int level = state.getLightValue();
+        if (level <= 0) return;
+        float dx = (float) (pos.getX() + 0.5 - px);
+        float dy = (float) (pos.getY() + 0.5 - py);
+        float dz = (float) (pos.getZ() + 0.5 - pz);
+        float d2 = dx * dx + dy * dy + dz * dz;
+        int slot = -1;
+        if (blocks < MAX_BLOCKS) {
+            slot = blocks++;
+        } else {
+            float worst = -1.0f;
+            int worstSlot = -1;
+            for (int i = 0; i < MAX_BLOCKS; i++) {
+                if (bdist[i] > worst) {
+                    worst = bdist[i];
+                    worstSlot = i;
+                }
+            }
+            if (d2 < worst) slot = worstSlot;
+        }
+        if (slot < 0) return;
+        bx[slot] = pos.getX();
+        by[slot] = pos.getY();
+        bz[slot] = pos.getZ();
+        blev[slot] = level;
+        float[] c = colorFor(state.getBlock());
+        br[slot] = c[0];
+        bg[slot] = c[1];
+        bb[slot] = c[2];
+        bdist[slot] = d2;
+    }
+
+    /** 填充每帧的光源缓冲（手持光源 + 缓存的方块光源）。 */
+    public static void build(EntityPlayer player, float pt) {
+        BUFFER.clear();
+        count = 0;
+        if (!RtConfig.dynamicLights || player == null || RtConfig.lightStrength <= 0) {
+            BUFFER.flip();
+            return;
+        }
+        float strength = RtConfig.lightStrength / 100.0f;
+        double eyeY = player.posY + player.getEyeHeight();
+        if (RtConfig.heldLight) {
+            addHeld(player, player.getHeldItemMainhand(), eyeY, strength, 1.0);
+            addHeld(player, player.getHeldItemOffhand(), eyeY, strength, -1.0);
+        }
+        for (int i = 0; i < blocks; i++) {
+            float t = Math.min(1.0f, blev[i] / 15.0f);
+            float radius = 3.5f + blev[i] * 0.7f;
+            float intensity = (0.35f + 0.65f * t) * t * strength;
+            add(bx[i] + 0.5, by[i] + 0.5, bz[i] + 0.5, radius, br[i], bg[i], bb[i], intensity);
+        }
+        for (int i = 0; i < FRAME_LIGHTS.size(); i++) {
+            float[] l = FRAME_LIGHTS.get(i);
+            float t = Math.min(1.0f, l[3] / 15.0f);
+            add(l[0], l[1], l[2], 4.0f + l[3] * 0.75f, l[4], l[5], l[6],
+                    (0.35f + 0.65f * t) * t * strength);
+        }
+        BUFFER.flip();
+        if (RtConfig.debugStats && (logCounter++ % 120) == 0) {
+            String first = count == 0 ? "-" : String.format(java.util.Locale.US,
+                    "(%.2f,%.2f,%.2f) r=%.1f rgb=(%.2f,%.2f,%.2f) i=%.2f",
+                    BUFFER.get(0), BUFFER.get(1), BUFFER.get(2), BUFFER.get(3),
+                    BUFFER.get(4), BUFFER.get(5), BUFFER.get(6), BUFFER.get(7));
+            System.out.println("[ActiniumRT] lights: count=" + count + " blockLights=" + blocks
+                    + " first=" + first
+                    + " held=" + (player.getHeldItemMainhand().getItem().getRegistryName()));
+        }
+    }
+
+    public static FloatBuffer buffer() {
+        return BUFFER;
+    }
+
+    private static void addHeld(EntityPlayer player, ItemStack stack, double eyeY, float strength,
+                                double side) {
+        if (stack == null || stack.isEmpty() || !(stack.getItem() instanceof ItemBlock)) return;
+        Block block = ((ItemBlock) stack.getItem()).getBlock();
+        IBlockState state = block.getDefaultState();
+        int level = state.getLightValue();
+        if (level <= 0) return;
+
+        // 把光源放在手部位置，只用身体/头部偏航角（不含相机俯仰）：
+        // 若按眼睛位置加视线方向放置，玩家转动视角时光源就会移动，
+        // 导致物品仍在手上、光影却随视角偏移。
+        double yaw = Math.toRadians(player.rotationYaw);
+        double fx = -Math.sin(yaw), fz = Math.cos(yaw);
+        double rx = -Math.cos(yaw), rz = -Math.sin(yaw);
+        double x = player.posX + fx * 0.28 + rx * 0.30 * side;
+        double y = eyeY - 0.35;
+        double z = player.posZ + fz * 0.28 + rz * 0.30 * side;
+
+        float[] c = colorFor(block);
+        float t = Math.min(1.0f, level / 15.0f);
+        add(x, y, z, 4.0f + level * 0.75f, c[0], c[1], c[2],
+                (0.4f + 0.6f * t) * t * strength);
+    }
+
+    private static void add(double x, double y, double z, float radius,
+                            float r, float g, float b, float intensity) {
+        if (count >= MAX_LIGHTS) return;
+        BUFFER.put((float) x).put((float) y).put((float) z).put(radius);
+        BUFFER.put(r).put(g).put(b).put(intensity);
+        count++;
+    }
+
+    private static float[] colorFor(Block block) {
+        String name = block.getRegistryName() == null ? "" : block.getRegistryName().getPath();
+        if (name.contains("torch") || name.contains("lantern") || name.contains("campfire")) {
+            return new float[]{1.0f, 0.72f, 0.42f};
+        }
+        if (name.contains("glowstone")) {
+            return new float[]{1.0f, 0.92f, 0.72f};
+        }
+        if (name.contains("sea_lantern")) {
+            return new float[]{0.72f, 0.92f, 1.0f};
+        }
+        if (name.contains("lava") || name.contains("fire") || name.contains("magma")) {
+            return new float[]{1.0f, 0.45f, 0.18f};
+        }
+        if (name.contains("redstone")) {
+            return new float[]{1.0f, 0.62f, 0.42f};
+        }
+        return new float[]{1.0f, 0.85f, 0.65f};
+    }
+}

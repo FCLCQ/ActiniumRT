@@ -1,0 +1,72 @@
+package fw;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.ByteBuffer;
+
+/**
+ * 加载随包附带的原生特效库（assets/actfx/native/arm64-v8a/libactfx.so）。
+ *
+ * 该库会被解压到 JVM 临时目录，因为 Android 的链接器不允许对共享存储中的文件调用
+ * dlopen。
+ */
+public final class NativeBridge {
+    private static boolean loaded = false;
+    private static boolean available = false;
+    private static String error = null;
+
+    private NativeBridge() {}
+
+    public static synchronized boolean ensureLoaded() {
+        if (loaded) return available;
+        loaded = true;
+        try {
+            File dir = new File(System.getProperty("java.io.tmpdir", "."), "actfx-native");
+            File out = new File(dir, "libactfx.so");
+            if (!dir.exists()) dir.mkdirs();
+            InputStream in = NativeBridge.class.getResourceAsStream("/assets/actfx/native/arm64-v8a/libactfx.so");
+            if (in == null) { error = "asset missing"; return false; }
+            try (OutputStream os = new FileOutputStream(out)) {
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+            } finally { in.close(); }
+            System.load(out.getAbsolutePath());
+            available = true;
+        } catch (Throwable t) {
+            error = t.toString();
+            available = false;
+        }
+        return available;
+    }
+
+    public static boolean isAvailable() { return available; }
+    public static String error() { return error; }
+
+    /** 创建 Vulkan 设备。成功时返回 0。 */
+    public static native int init();
+    /**
+     * 渲染一帧特效。
+     *
+     * @param sceneW/sceneH 场景快照的尺寸（RGBA8，原点在左下角）
+     * @param scene        降采样后的场景颜色（sceneW*sceneH*4 字节）
+     * @param out          输出的 RGBA8（width*height*4 字节）
+     * @param depth        场景深度，float32 格式（depthW*depthH*4 字节），可为 null
+     * @param depthW/depthH 深度快照的尺寸；为 0 时关闭深度输入
+     */
+    /** 原生库中已注册的通道数量（未初始化时为 0）。 */
+    public static native int passCount();
+
+    /** 把用户自行编译的 SPIR-V 计算着色器注册为新通道；返回其索引，失败返回 -1。 */
+    public static native int registerPass(ByteBuffer spirv, int size);
+
+    /** 销毁所有已注册的通道（包含内置通道）。 */
+    public static native void clearPasses();
+
+    public static native int render(int pass, int width, int height, float time,
+                                    int sceneW, int sceneH, ByteBuffer scene, ByteBuffer out,
+                                    ByteBuffer depth, int depthW, int depthH);
+    public static native void shutdown();
+}

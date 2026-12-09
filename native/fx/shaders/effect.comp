@@ -1,0 +1,45 @@
+#version 460 core
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) buffer OutBuf { vec4 outColor[]; } o;
+layout(binding = 1) uniform sampler2D scene;   // downsampled frame colour from Java
+layout(binding = 3) readonly buffer DepthBuf { float depth[]; } db; // scene depth from Java
+layout(push_constant) uniform PC {
+    ivec4 size;
+    float time;
+    int depthValid;
+    int depthW;
+    int depthH;
+    int pad;
+} pc;
+
+// Window-space scene depth at an effect pixel (same bottom-left grid as the output).
+// Returns the far value 1.0 when no real depth was captured this frame.
+float sceneDepth(ivec2 p) {
+    if (pc.depthValid == 0 || pc.depthW <= 0 || pc.depthH <= 0) return 1.0;
+    ivec2 q = clamp(p, ivec2(0), ivec2(pc.depthW, pc.depthH) - ivec2(1));
+    return db.depth[q.y * pc.depthW + q.x];
+}
+
+// Example post-processing effect: desaturate + warm tint + vignette.
+// Replace the body with your own grade and keep the bindings.
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.size.x || p.y >= pc.size.y) return;
+
+    vec2 uv = (vec2(p) + 0.5) / vec2(pc.size.xy);
+    vec3 c = texture(scene, uv).rgb;
+
+    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    c = mix(c, vec3(l), 0.45);                       // desaturate
+    c = mix(c, c * vec3(1.06, 1.0, 0.92), 0.35);     // warm tint
+    vec2 d = uv - 0.5;
+    float v = smoothstep(0.85, 0.35, length(d));     // vignette
+    c *= mix(0.55, 1.0, v);
+
+    // 0.5.0 real depth input: a barely visible depth cue (distant geometry a touch darker).
+    float depthCue = pc.depthValid != 0 ? sceneDepth(p) : 0.0;
+    c *= 1.0 - 0.04 * depthCue;
+
+    o.outColor[p.y * pc.size.x + p.x] = vec4(c, 1.0);
+}

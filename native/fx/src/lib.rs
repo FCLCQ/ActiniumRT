@@ -1,0 +1,574 @@
+//! 面向 Android（arm64）的最小 Vulkan 计算框架，MIT 许可。
+//!
+//! 提供设备初始化、计算管线模板，以及把 RGBA8 效果缓冲渲染进 Java
+//! direct ByteBuffer 的 JNI 桥接。自定义 shader 写在 `shaders/effect.comp`，
+//! 其余管线代码保持不变。
+
+use ash::vk;
+use std::ffi::{c_char, c_void, CStr, CString};
+
+type Gipa = unsafe extern "system" fn(vk::Instance, *const c_char) -> Option<unsafe extern "system" fn()>;
+type GetBufAddr = unsafe extern "system" fn(*mut c_void, *mut c_void) -> *mut c_void;
+const JNI_GET_DIRECT_BUFFER_ADDRESS: usize = 230;
+
+extern "C" {
+    fn dlopen(f: *const c_char, flag: i32) -> *mut c_void;
+    fn dlsym(h: *mut c_void, s: *const c_char) -> *mut c_void;
+}
+
+fn log(msg: &str) {
+    eprintln!("[actfx] {}", msg);
+    if let Ok(path) = std::env::var("ACTFX_LOG") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "{}", msg);
+        }
+    }
+}
+
+struct Gpu {
+    /// 在整个实例生命周期内持有 Vulkan loader。
+    #[allow(dead_code)]
+    entry: ash::Entry,
+    instance: ash::Instance,
+    device: ash::Device,
+    phys: vk::PhysicalDevice,
+    queue: vk::Queue,
+    pool: vk::CommandPool,
+    layout: vk::DescriptorSetLayout,
+    desc_pool: vk::DescriptorPool,
+    desc_set: vk::DescriptorSet,
+    pipe_layout: vk::PipelineLayout,
+    pipelines: Vec<vk::Pipeline>,
+    shaders: Vec<vk::ShaderModule>,
+    out_buf: vk::Buffer,
+    out_mem: vk::DeviceMemory,
+    read_buf: vk::Buffer,
+    read_mem: vk::DeviceMemory,
+    cap: usize,
+    scene_img: vk::Image,
+    scene_view: vk::ImageView,
+    scene_mem: vk::DeviceMemory,
+    scene_sampler: vk::Sampler,
+    scene_w: u32,
+    scene_h: u32,
+    scene_staging: vk::Buffer,
+    scene_staging_mem: vk::DeviceMemory,
+    depth_buf: vk::Buffer,
+    depth_mem: vk::DeviceMemory,
+    depth_cap: usize,
+    depth_staging: vk::Buffer,
+    depth_staging_mem: vk::DeviceMemory,
+    dummy_depth: vk::Buffer,
+    dummy_depth_mem: vk::DeviceMemory,
+    cache: vk::PipelineCache,
+}
+
+unsafe fn system_entry() -> Result<ash::Entry, String> {
+    let name = CString::new("libvulkan.so").unwrap();
+    let h = dlopen(name.as_ptr(), 2);
+    if h.is_null() { return Err("dlopen libvulkan.so failed".into()); }
+    let sym = CString::new("vkGetInstanceProcAddr").unwrap();
+    let f = dlsym(h, sym.as_ptr());
+    if f.is_null() { return Err("dlsym failed".into()); }
+    let gipa: Gipa = std::mem::transmute(f);
+    Ok(ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr: gipa }))
+}
+
+fn mem_type(inst: &ash::Instance, phys: vk::PhysicalDevice, bits: u32, flags: vk::MemoryPropertyFlags) -> u32 {
+    let props = unsafe { inst.get_physical_device_memory_properties(phys) };
+    for i in 0..props.memory_type_count {
+        if bits & (1 << i) != 0 && props.memory_types[i as usize].property_flags.contains(flags) {
+            return i;
+        }
+    }
+    0
+}
+
+impl Gpu {
+    unsafe fn new() -> Result<Gpu, String> {
+        let entry = system_entry()?;
+        let app = vk::ApplicationInfo::default()
+            .application_name(CStr::from_bytes_with_nul(b"actfx\0").unwrap())
+            .api_version(vk::make_api_version(0, 1, 1, 0));
+        let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)
+            .map_err(|e| format!("instance: {:?}", e))?;
+        let physs = instance.enumerate_physical_devices().map_err(|e| format!("phys: {:?}", e))?;
+        let phys = *physs.first().ok_or("no vulkan device")?;
+        let props = instance.get_physical_device_properties(phys);
+        let name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy();
+        log(&format!("device: {} api={}.{}.{}", name,
+            vk::api_version_major(props.api_version), vk::api_version_minor(props.api_version), vk::api_version_patch(props.api_version)));
+        let qprops = instance.get_physical_device_queue_family_properties(phys);
+        let qfam = qprops.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE)).unwrap_or(0) as u32;
+        let prio = [1.0f32];
+        let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qfam).queue_priorities(&prio)];
+        let device = instance.create_device(phys, &vk::DeviceCreateInfo::default().queue_create_infos(&qci), None)
+            .map_err(|e| format!("device: {:?}", e))?;
+        let queue = device.get_device_queue(qfam, 0);
+        let pool = device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(qfam)
+            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(|e| format!("pool: {:?}", e))?;
+
+        let binding = [
+            vk::DescriptorSetLayoutBinding::default().binding(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default().binding(1)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default().binding(3)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        ];
+        let layout = device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding), None)
+            .map_err(|e| format!("dsl: {:?}", e))?;
+        let sizes = [
+            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(2),
+            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).descriptor_count(1),
+        ];
+        let desc_pool = device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None)
+            .map_err(|e| format!("dpool: {:?}", e))?;
+        let desc_set = device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(desc_pool).set_layouts(&[layout])).map_err(|e| format!("dset: {:?}", e))?[0];
+        let push = vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(32);
+        let pipe_layout = device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(&[layout]).push_constant_ranges(&[push]), None).map_err(|e| format!("pl: {:?}", e))?;
+        let mut shaders: Vec<vk::ShaderModule> = Vec::new();
+        let mut pipelines: Vec<vk::Pipeline> = Vec::new();
+        // 编译和磁盘缓存共用同一个 cache 实例：每个 pass 新建 cache 会让保存的
+        // 文件失去意义（它从未记录过已编译的 PSO）。
+        let cache = Self::load_cache(&device);
+        let blobs: [&[u8]; 2] = [
+            include_bytes!("../shaders/effect.spv"),
+            include_bytes!("../shaders/pass_vignette.spv"),
+        ];
+        for i in 0..blobs.len() {
+            let mut spv = std::io::Cursor::new(blobs[i]);
+            let code = ash::util::read_spv(&mut spv).map_err(|e| format!("spv {}: {:?}", i, e))?;
+            let shader = device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
+                .map_err(|e| format!("shader {}: {:?}", i, e))?;
+            let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE)
+                .module(shader).name(CStr::from_bytes_with_nul(b"main\0").unwrap());
+            let ci = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(pipe_layout)];
+            let p = device.create_compute_pipelines(cache, &ci, None)
+                .map_err(|(_, e)| format!("pipeline {}: {:?}", i, e))?[0];
+            shaders.push(shader);
+            pipelines.push(p);
+        }
+
+        let mut gpu = Gpu { entry, instance, device, phys, queue, pool, layout, desc_pool, desc_set,
+                 pipe_layout, pipelines, shaders,
+                 out_buf: vk::Buffer::null(), out_mem: vk::DeviceMemory::null(),
+                 read_buf: vk::Buffer::null(), read_mem: vk::DeviceMemory::null(), cap: 0,
+                 scene_img: vk::Image::null(), scene_view: vk::ImageView::null(),
+                 scene_mem: vk::DeviceMemory::null(), scene_sampler: vk::Sampler::null(),
+                 scene_w: 0, scene_h: 0,
+                 scene_staging: vk::Buffer::null(), scene_staging_mem: vk::DeviceMemory::null(),
+                 depth_buf: vk::Buffer::null(), depth_mem: vk::DeviceMemory::null(), depth_cap: 0,
+                 depth_staging: vk::Buffer::null(), depth_staging_mem: vk::DeviceMemory::null(),
+                 dummy_depth: vk::Buffer::null(), dummy_depth_mem: vk::DeviceMemory::null(),
+                 cache };
+        // binding 3 必须始终有效：Java 侧没有 depth 时用一个 1 个 float 的零缓冲代替。
+        let (db, dm) = gpu.buffer(4, vk::BufferUsageFlags::STORAGE_BUFFER,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)?;
+        {
+            let ptr = gpu.device.map_memory(dm, 0, 4, vk::MemoryMapFlags::empty())
+                .map_err(|e| format!("dummy depth map: {:?}", e))?;
+            std::ptr::write_bytes(ptr as *mut u8, 0, 4);
+            gpu.device.unmap_memory(dm);
+        }
+        gpu.dummy_depth = db;
+        gpu.dummy_depth_mem = dm;
+        Ok(gpu)
+    }
+
+    const CACHE_PATH: &'static str = "config/actfx/pipeline_cache.bin";
+
+    unsafe fn load_cache(device: &ash::Device) -> vk::PipelineCache {
+        if let Ok(data) = std::fs::read(Self::CACHE_PATH) {
+            if data.len() >= 4 && data.len() % 4 == 0 {
+                if let Ok(cache) = device.create_pipeline_cache(
+                    &vk::PipelineCacheCreateInfo::default().initial_data(&data), None) {
+                    eprintln!("[actfx] pipeline cache loaded ({} bytes)", data.len());
+                    return cache;
+                }
+            }
+        }
+        device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+            .unwrap_or(vk::PipelineCache::null())
+    }
+
+    unsafe fn save_cache(&self) {
+        if self.cache == vk::PipelineCache::null() { return; }
+        if let Ok(data) = self.device.get_pipeline_cache_data(self.cache) {
+            if let Some(parent) = std::path::Path::new(Self::CACHE_PATH).parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let bytes: Vec<u8> = data.iter().flat_map(|w| w.to_le_bytes()).collect();
+            if std::fs::write(Self::CACHE_PATH, bytes).is_ok() {
+                eprintln!("[actfx] pipeline cache saved");
+            }
+        }
+    }
+
+    unsafe fn one_shot<F: FnOnce(vk::CommandBuffer)>(&self, f: F) -> Result<(), String> {
+        let cb = self.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default()
+            .command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))
+            .map_err(|e| format!("cb: {:?}", e))?[0];
+        self.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| format!("begin: {:?}", e))?;
+        f(cb);
+        self.device.end_command_buffer(cb).map_err(|e| format!("end: {:?}", e))?;
+        self.device.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&[cb])], vk::Fence::null())
+            .map_err(|e| format!("submit: {:?}", e))?;
+        self.device.device_wait_idle().map_err(|e| format!("wait: {:?}", e))?;
+        self.device.free_command_buffers(self.pool, &[cb]);
+        Ok(())
+    }
+
+    unsafe fn buffer(&self, size: u64, usage: vk::BufferUsageFlags, flags: vk::MemoryPropertyFlags) -> Result<(vk::Buffer, vk::DeviceMemory), String> {
+        let buf = self.device.create_buffer(&vk::BufferCreateInfo::default().size(size)
+            .usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE), None).map_err(|e| format!("buf {:?}", e))?;
+        let req = self.device.get_buffer_memory_requirements(buf);
+        let mt = mem_type(&self.instance, self.phys, req.memory_type_bits, flags);
+        let mem = self.device.allocate_memory(&vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size).memory_type_index(mt), None).map_err(|e| format!("mem {:?}", e))?;
+        self.device.bind_buffer_memory(buf, mem, 0).map_err(|e| format!("bind {:?}", e))?;
+        Ok((buf, mem))
+    }
+
+    unsafe fn ensure_scene(&mut self, sw: u32, sh: u32) -> Result<(), String> {
+        if self.scene_w == sw && self.scene_h == sh { return Ok(()); }
+        if self.scene_img != vk::Image::null() { self.device.destroy_image(self.scene_img, None); }
+        if self.scene_view != vk::ImageView::null() { self.device.destroy_image_view(self.scene_view, None); }
+        if self.scene_mem != vk::DeviceMemory::null() { self.device.free_memory(self.scene_mem, None); }
+        if self.scene_staging != vk::Buffer::null() { self.device.destroy_buffer(self.scene_staging, None); }
+        if self.scene_staging_mem != vk::DeviceMemory::null() { self.device.free_memory(self.scene_staging_mem, None); }
+        let img = self.device.create_image(&vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D).format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D { width: sw, height: sh, depth: 1 }).mip_levels(1)
+            .array_layers(1).samples(vk::SampleCountFlags::TYPE_1).tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
+            .initial_layout(vk::ImageLayout::UNDEFINED), None).map_err(|e| format!("scene img {:?}", e))?;
+        let req = self.device.get_image_memory_requirements(img);
+        let mt = mem_type(&self.instance, self.phys, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL);
+        let mem = self.device.allocate_memory(&vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size).memory_type_index(mt), None).map_err(|e| format!("scene mem {:?}", e))?;
+        self.device.bind_image_memory(img, mem, 0).map_err(|e| format!("scene bind {:?}", e))?;
+        let view = self.device.create_image_view(&vk::ImageViewCreateInfo::default().image(img)
+            .view_type(vk::ImageViewType::TYPE_2D).format(vk::Format::R8G8B8A8_UNORM)
+            .subresource_range(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 }), None)
+            .map_err(|e| format!("scene view {:?}", e))?;
+        if self.scene_sampler == vk::Sampler::null() {
+            self.scene_sampler = self.device.create_sampler(&vk::SamplerCreateInfo::default()
+                .mag_filter(vk::Filter::LINEAR).min_filter(vk::Filter::LINEAR)
+                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE), None)
+                .map_err(|e| format!("sampler {:?}", e))?;
+        }
+        let (st, stm) = self.buffer((sw as u64) * (sh as u64) * 4,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)?;
+        self.scene_img = img; self.scene_view = view; self.scene_mem = mem;
+        self.scene_w = sw; self.scene_h = sh;
+        self.scene_staging = st; self.scene_staging_mem = stm;
+        Ok(())
+    }
+
+    unsafe fn ensure_depth(&mut self, floats: usize) -> Result<(), String> {
+        if self.depth_buf != vk::Buffer::null() && self.depth_cap >= floats {
+            return Ok(());
+        }
+        if self.depth_buf != vk::Buffer::null() { self.device.destroy_buffer(self.depth_buf, None); }
+        if self.depth_mem != vk::DeviceMemory::null() { self.device.free_memory(self.depth_mem, None); }
+        if self.depth_staging != vk::Buffer::null() { self.device.destroy_buffer(self.depth_staging, None); }
+        if self.depth_staging_mem != vk::DeviceMemory::null() { self.device.free_memory(self.depth_staging_mem, None); }
+        let bytes = (floats * 4) as u64;
+        let (b, m) = self.buffer(bytes,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        self.depth_buf = b; self.depth_mem = m; self.depth_cap = floats;
+        let (sb, sm) = self.buffer(bytes,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)?;
+        self.depth_staging = sb; self.depth_staging_mem = sm;
+        Ok(())
+    }
+
+    unsafe fn render(&mut self, pass: u32, w: usize, h: usize, time: f32,
+                     sw: u32, sh: u32, scene: &[u8],
+                     depth: Option<&[f32]>, dw: u32, dh: u32,
+                     out: &mut [u8]) -> Result<(), String> {
+        self.ensure_scene(sw, sh)?;
+        let depth_len = depth.map(|d| d.len()).unwrap_or(0);
+        let depth_valid = depth_len > 0 && dw > 0 && dh > 0;
+        if depth_valid { self.ensure_depth(depth_len)?; }
+        let sptr = self.device.map_memory(self.scene_staging_mem, 0, (sw as u64) * (sh as u64) * 4,
+            vk::MemoryMapFlags::empty()).map_err(|e| format!("map scene {:?}", e))?;
+        std::ptr::copy_nonoverlapping(scene.as_ptr(), sptr as *mut u8, (sw as u64 * sh as u64 * 4) as usize);
+        self.device.unmap_memory(self.scene_staging_mem);
+        if depth_valid {
+            let d = depth.unwrap();
+            let dptr = self.device.map_memory(self.depth_staging_mem, 0, (depth_len * 4) as u64,
+                vk::MemoryMapFlags::empty()).map_err(|e| format!("map depth {:?}", e))?;
+            std::ptr::copy_nonoverlapping(d.as_ptr() as *const u8, dptr as *mut u8, depth_len * 4);
+            self.device.unmap_memory(self.depth_staging_mem);
+        }
+        let img = self.scene_img;
+        let depth_bytes = (depth_len * 4) as u64;
+        self.one_shot(|cb| {
+            let rng = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+            let to_dst = vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::UNDEFINED).new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .image(img).subresource_range(rng)
+                .src_access_mask(vk::AccessFlags::empty()).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+            self.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[to_dst]);
+            let region = vk::BufferImageCopy::default().image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+                .image_extent(vk::Extent3D { width: sw, height: sh, depth: 1 });
+            self.device.cmd_copy_buffer_to_image(cb, self.scene_staging, img,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
+            let to_shader = vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL).new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .image(img).subresource_range(rng)
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ);
+            self.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[], &[], &[to_shader]);
+            if depth_valid {
+                self.device.cmd_copy_buffer(cb, self.depth_staging, self.depth_buf,
+                    &[vk::BufferCopy::default().size(depth_bytes)]);
+                let depth_barrier = vk::BufferMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .buffer(self.depth_buf).size(depth_bytes);
+                self.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[], &[depth_barrier], &[]);
+            }
+        })?;
+        let n = w * h;
+        if self.cap < n {
+            if self.out_buf != vk::Buffer::null() { self.device.destroy_buffer(self.out_buf, None); }
+            if self.out_mem != vk::DeviceMemory::null() { self.device.free_memory(self.out_mem, None); }
+            if self.read_buf != vk::Buffer::null() { self.device.destroy_buffer(self.read_buf, None); }
+            if self.read_mem != vk::DeviceMemory::null() { self.device.free_memory(self.read_mem, None); }
+            let (ob, om) = self.buffer((n * 16) as u64,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+            let (rb, rm) = self.buffer((n * 16) as u64,
+                vk::BufferUsageFlags::TRANSFER_DST, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)?;
+            self.out_buf = ob; self.out_mem = om; self.read_buf = rb; self.read_mem = rm; self.cap = n;
+        }
+        let info = [vk::DescriptorBufferInfo::default().buffer(self.out_buf).range((n * 16) as u64)];
+        let image_info = [vk::DescriptorImageInfo::default().image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .image_view(self.scene_view).sampler(self.scene_sampler)];
+        let depth_buffer = if depth_valid { self.depth_buf } else { self.dummy_depth };
+        let depth_range = if depth_valid { (depth_len * 4) as u64 } else { 4 };
+        let depth_info = [vk::DescriptorBufferInfo::default().buffer(depth_buffer).range(depth_range)];
+        self.device.update_descriptor_sets(&[
+            vk::WriteDescriptorSet::default().dst_set(self.desc_set)
+                .dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&info).descriptor_count(1),
+            vk::WriteDescriptorSet::default().dst_set(self.desc_set)
+                .dst_binding(1).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&image_info).descriptor_count(1),
+            vk::WriteDescriptorSet::default().dst_set(self.desc_set)
+                .dst_binding(3).descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&depth_info).descriptor_count(1),
+        ], &[]);
+        let mut pc = [0u32; 8];
+        pc[0] = w as u32; pc[1] = h as u32; pc[2] = 0; pc[3] = 0;
+        pc[4] = time.to_bits();
+        pc[5] = if depth_valid { 1 } else { 0 };
+        pc[6] = if depth_valid { dw } else { 0 };
+        pc[7] = if depth_valid { dh } else { 0 };
+        let pcbytes: &[u8] = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 32);
+        let gx = (w as u32 + 7) / 8;
+        let gy = (h as u32 + 7) / 8;
+        let sets = [self.desc_set];
+        let pipeline = match self.pipelines.get(pass as usize) {
+            Some(p) => *p,
+            None => return Err(format!("pass {} out of range ({} registered)", pass, self.pipelines.len())),
+        };
+        self.one_shot(|cb| {
+            self.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+            self.device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, self.pipe_layout, 0, &sets, &[]);
+            self.device.cmd_push_constants(cb, self.pipe_layout, vk::ShaderStageFlags::COMPUTE, 0, pcbytes);
+            self.device.cmd_dispatch(cb, gx, gy, 1);
+            let b = vk::BufferMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(self.out_buf).size((n * 16) as u64);
+            self.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[b], &[]);
+            self.device.cmd_copy_buffer(cb, self.out_buf, self.read_buf,
+                &[vk::BufferCopy::default().size((n * 16) as u64)]);
+        })?;
+        let ptr = self.device.map_memory(self.read_mem, 0, (n * 16) as u64, vk::MemoryMapFlags::empty())
+            .map_err(|e| format!("map: {:?}", e))?;
+        let floats = std::slice::from_raw_parts(ptr as *const f32, n * 4);
+        for i in 0..n {
+            let (r, g, b, a) = (floats[i*4], floats[i*4+1], floats[i*4+2], floats[i*4+3]);
+            out[i*4] = (r.clamp(0.0,1.0)*255.0) as u8;
+            out[i*4+1] = (g.clamp(0.0,1.0)*255.0) as u8;
+            out[i*4+2] = (b.clamp(0.0,1.0)*255.0) as u8;
+            out[i*4+3] = (a.clamp(0.0,1.0)*255.0) as u8;
+        }
+        self.device.unmap_memory(self.read_mem);
+        Ok(())
+    }
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        unsafe {
+            let dev = &self.device;
+            // 运行时注册的 pass（热重载）可能不在内置列表里
+            for p in self.pipelines.drain(..) { dev.destroy_pipeline(p, None); }
+            for sh in self.shaders.drain(..) { dev.destroy_shader_module(sh, None); }
+            for (b, m) in [(self.out_buf, self.out_mem), (self.read_buf, self.read_mem),
+                           (self.scene_staging, self.scene_staging_mem),
+                           (self.depth_buf, self.depth_mem), (self.depth_staging, self.depth_staging_mem),
+                           (self.dummy_depth, self.dummy_depth_mem)] {
+                if b != vk::Buffer::null() { dev.destroy_buffer(b, None); }
+                if m != vk::DeviceMemory::null() { dev.free_memory(m, None); }
+            }
+            if self.scene_img != vk::Image::null() { dev.destroy_image(self.scene_img, None); }
+            if self.scene_view != vk::ImageView::null() { dev.destroy_image_view(self.scene_view, None); }
+            if self.scene_mem != vk::DeviceMemory::null() { dev.free_memory(self.scene_mem, None); }
+            if self.scene_sampler != vk::Sampler::null() { dev.destroy_sampler(self.scene_sampler, None); }
+            if self.desc_pool != vk::DescriptorPool::null() { dev.destroy_descriptor_pool(self.desc_pool, None); }
+            if self.layout != vk::DescriptorSetLayout::null() { dev.destroy_descriptor_set_layout(self.layout, None); }
+            if self.pipe_layout != vk::PipelineLayout::null() { dev.destroy_pipeline_layout(self.pipe_layout, None); }
+            if self.cache != vk::PipelineCache::null() { dev.destroy_pipeline_cache(self.cache, None); }
+            dev.destroy_command_pool(self.pool, None);
+            dev.destroy_device(None);
+            self.instance.destroy_instance(None);
+            eprintln!("[actfx] GPU resources released");
+        }
+    }
+}
+
+struct Holder(Option<Gpu>);
+unsafe impl Send for Holder {}
+static GPU: std::sync::Mutex<Holder> = std::sync::Mutex::new(Holder(None));
+
+unsafe fn direct_addr(env: *mut c_void, obj: *mut c_void) -> *mut c_void {
+    if env.is_null() || obj.is_null() { return std::ptr::null_mut(); }
+    let table = *(env as *mut *mut *mut c_void);
+    let f: GetBufAddr = std::mem::transmute(*table.add(JNI_GET_DIRECT_BUFFER_ADDRESS));
+    f(env, obj)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_fw_NativeBridge_init(_env: *mut c_void, _this: *mut c_void) -> i32 {
+    match unsafe { Gpu::new() } {
+        Ok(g) => { let mut h = GPU.lock().unwrap(); h.0 = Some(g); 0 }
+        Err(e) => { log(&format!("init failed: {}", e)); 1 }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_fw_NativeBridge_render(
+    env: *mut c_void, _this: *mut c_void, pass: i32, w: i32, h: i32, time: f32,
+    sw: i32, sh: i32, scene_obj: *mut c_void, out_obj: *mut c_void,
+    depth_obj: *mut c_void, depth_w: i32, depth_h: i32,
+) -> i32 {
+    if w <= 0 || h <= 0 || sw <= 0 || sh <= 0 { return 2; }
+    let scene = unsafe { direct_addr(env, scene_obj) };
+    let out = unsafe { direct_addr(env, out_obj) };
+    if out.is_null() || scene.is_null() { return 3; }
+    let n = (w as usize) * (h as usize);
+    let sn = (sw as usize) * (sh as usize);
+    let buf = unsafe { std::slice::from_raw_parts_mut(out as *mut u8, n * 4) };
+    let scene_buf = unsafe { std::slice::from_raw_parts(scene as *const u8, sn * 4) };
+    let depth = if depth_w > 0 && depth_h > 0 && !depth_obj.is_null() {
+        let dptr = unsafe { direct_addr(env, depth_obj) };
+        if dptr.is_null() { None } else {
+            let dn = (depth_w as usize) * (depth_h as usize);
+            Some(unsafe { std::slice::from_raw_parts(dptr as *const f32, dn) })
+        }
+    } else {
+        None
+    };
+    let mut g = GPU.lock().unwrap();
+    match g.0.as_mut() {
+        Some(gpu) => match unsafe { gpu.render(pass.max(0) as u32, w as usize, h as usize, time,
+                sw as u32, sh as u32, scene_buf, depth, depth_w.max(0) as u32, depth_h.max(0) as u32, buf) } {
+            Ok(()) => 0,
+            Err(e) => { log(&format!("render failed: {}", e)); 4 }
+        },
+        None => 5,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_fw_NativeBridge_shutdown(_env: *mut c_void, _this: *mut c_void) {
+    // 把 Gpu 从 holder 中取出，让它的 Drop 真正执行并释放所有
+    // Vulkan 对象；先保存 cache 可以保持磁盘上的管线缓存是最新的。
+    let mut holder = GPU.lock().unwrap();
+    if let Some(gpu) = holder.0.take() {
+        unsafe { gpu.save_cache(); }
+        drop(gpu);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_fw_NativeBridge_registerPass(
+    env: *mut c_void, _this: *mut c_void, spv_obj: *mut c_void, size: i32,
+) -> i32 {
+    if size <= 0 || size % 4 != 0 { return -1; }
+    let ptr = unsafe { direct_addr(env, spv_obj) };
+    if ptr.is_null() { return -1; }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, size as usize) };
+    let mut g = GPU.lock().unwrap();
+    match g.0.as_mut() {
+        Some(gpu) => unsafe {
+            let mut cur = std::io::Cursor::new(bytes);
+            match ash::util::read_spv(&mut cur) {
+                Ok(code) => {
+                    let shader = gpu.device.create_shader_module(
+                        &vk::ShaderModuleCreateInfo::default().code(&code), None);
+                    match shader {
+                        Ok(shader) => {
+                            let stage = vk::PipelineShaderStageCreateInfo::default()
+                                .stage(vk::ShaderStageFlags::COMPUTE).module(shader)
+                                .name(CStr::from_bytes_with_nul(b"main\0").unwrap());
+                            let ci = [vk::ComputePipelineCreateInfo::default()
+                                .stage(stage).layout(gpu.pipe_layout)];
+                            match gpu.device.create_compute_pipelines(gpu.cache, &ci, None) {
+                                Ok(ps) => {
+                                    gpu.shaders.push(shader);
+                                    gpu.pipelines.push(ps[0]);
+                                    (gpu.pipelines.len() - 1) as i32
+                                }
+                                Err(_) => -1,
+                            }
+                        }
+                        Err(_) => -1,
+                    }
+                }
+                Err(_) => -1,
+            }
+        },
+        None => -1,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_fw_NativeBridge_clearPasses(_env: *mut c_void, _this: *mut c_void) {
+    let mut g = GPU.lock().unwrap();
+    if let Some(gpu) = g.0.as_mut() {
+        unsafe {
+            for p in gpu.pipelines.drain(..) { gpu.device.destroy_pipeline(p, None); }
+            for s in gpu.shaders.drain(..) { gpu.device.destroy_shader_module(s, None); }
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_fw_NativeBridge_passCount(_env: *mut c_void, _this: *mut c_void) -> i32 {
+    let g = GPU.lock().unwrap();
+    g.0.as_ref().map(|gpu| gpu.pipelines.len() as i32).unwrap_or(0)
+}

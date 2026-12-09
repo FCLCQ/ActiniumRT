@@ -1,0 +1,23 @@
+{
+  "modList": [
+    {
+      "modid": "${modid}",
+      "name": "${name}",
+      "version": "${version}",
+      "mcversion": "${mcversion}",
+      "description": "Minecraft 1.12.2（Outlands/Actinium）的硬件光追阴影与 RTAO，基于 Vulkan ray_query。",
+      "authorList": [
+        "ActiniumRT contributors"
+      ],
+      "credits": "",
+      "url": "https://github.com/FCLCQ/ActiniumRT",
+      "updateJSON": "",
+      "logoFile": "",
+      "modProperties": {}
+    }
+  ],
+  "jar": {
+    "schemaVersion": 1,
+    "license": "MIT"
+  }
+}
