@@ -32,6 +32,7 @@ public final class RtPass {
 
     private static boolean shadowFailLogged;
     private static boolean sceneLogged;
+    private static int lastLoggedVertices;
     private static boolean modelDiagDone;
     private static boolean nativeLogged;
     private static boolean failedOnce;
@@ -49,6 +50,7 @@ public final class RtPass {
     private static Object lastWorld;
 
     private static long perfBuildNs, perfNativeNs;
+    private static int lastSlowLogFrame;
     /** 最近一帧的场景构建与原生调用耗时（纳秒），不受 debugStats 影响。 */
     public static long lastBuildNs, lastNativeNs;
     /** rtSetLightGrid 的最近返回码与累计上传次数；-1 表示尚未调用。 */
@@ -133,10 +135,15 @@ public final class RtPass {
                 long t0 = System.nanoTime();
                 FloatBuffer verts = SceneGeometry.build(mc);
                 long t1 = System.nanoTime();
-                if (!sceneLogged) {
+                // 只在规模明显变化时打印：一次性打印会让日志长期停在首帧的数字上，
+                // 与后来的配置（例如改过阴影半径）对不上。
+                if (!sceneLogged || Math.abs(SceneGeometry.vertexCount - lastLoggedVertices)
+                        > Math.max(2048, lastLoggedVertices / 5)) {
                     sceneLogged = true;
+                    lastLoggedVertices = SceneGeometry.vertexCount;
                     System.out.println("[ActiniumRT] scene(models): vertices=" + SceneGeometry.vertexCount
-                            + " thirdPerson=" + mc.gameSettings.thirdPersonView);
+                            + " thirdPerson=" + mc.gameSettings.thirdPersonView
+                            + " radius=" + RtConfig.shadowRadius);
                 }
                 if (SceneGeometry.vertexCount <= 0) return;
                 // 光照网格只在静态几何重建后变化，单独上传一次。
@@ -167,6 +174,15 @@ public final class RtPass {
                 long t2 = System.nanoTime();
                 lastBuildNs = t1 - t0;
                 lastNativeNs = t2 - t1;
+                // 原生耗时明显偏高时隔一段时间提示一次，不必开 debugStats 才能发现回归。
+                if (lastNativeNs > 8_000_000L && (rtFrame - lastSlowLogFrame) > 300) {
+                    lastSlowLogFrame = rtFrame;
+                    System.out.println(String.format(java.util.Locale.US,
+                            "[ActiniumRT] slow native frame: native=%.2fms build=%.2fms %dx%d"
+                                    + " ao=%d sun=%s samples=%d",
+                            lastNativeNs / 1e6, lastBuildNs / 1e6, hw, hh,
+                            RtConfig.aoSamples, RtConfig.sunShadows, RtConfig.samples));
+                }
                 if (RtConfig.debugStats) {
                     perfBuildNs += t1 - t0;
                     perfNativeNs += t2 - t1;
