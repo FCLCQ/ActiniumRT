@@ -8,6 +8,7 @@ mod rt;
 struct RtHolder(Option<rt::Rt>);
 unsafe impl Send for RtHolder {}
 static RT: std::sync::Mutex<RtHolder> = std::sync::Mutex::new(RtHolder(None));
+static DEVICE_INFO: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 static mut STATS_COUNT: i32 = 0;
 static mut TRI_CALLS: u32 = 0;
 static mut TRI_SCENE_NS: u64 = 0;
@@ -26,6 +27,21 @@ type GetDirectBufferAddressFn = unsafe extern "system" fn(*mut c_void, *mut c_vo
 
 /// JNI 函数表中 GetDirectBufferAddress 的索引。
 const JNI_GET_DIRECT_BUFFER_ADDRESS: usize = 230;
+/// JNI 函数表中 NewStringUTF 的索引。返回的 jstring 由 JVM 持有，调用方不需要释放。
+const JNI_NEW_STRING_UTF: usize = 167;
+
+unsafe fn new_string_utf(env: *mut c_void, text: &str) -> *mut c_void {
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
+    let table = *(env as *mut *mut *mut c_void);
+    let f: unsafe extern "system" fn(*mut c_void, *const c_char) -> *mut c_void =
+        std::mem::transmute(*table.add(JNI_NEW_STRING_UTF));
+    // NewStringUTF 要求 NUL 结尾且不含内部 NUL，先把内部 NUL 换成空格。
+    let safe: String = text.chars().map(|c| if c == '\0' { ' ' } else { c }).collect();
+    let c = CString::new(safe).unwrap_or_else(|_| CString::new("").unwrap());
+    f(env, c.as_ptr())
+}
 
 unsafe fn direct_buffer_address(env: *mut c_void, obj: *mut c_void) -> *mut c_void {
     if env.is_null() || obj.is_null() {
@@ -103,11 +119,15 @@ unsafe fn probe_device() -> Result<String, String> {
     if let Some(&phys) = physs.first() {
         let props = instance.get_physical_device_properties(phys);
         let name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy();
+        // driverVersion 按 Vulkan 约定的 22/10/10 位打包，不是按语义化版本。
+        let dv = props.driver_version;
         out.push_str(&format!("device: {} vendor=0x{:04x} api={}.{}.{}\n",
             name, props.vendor_id,
             vk::api_version_major(props.api_version),
             vk::api_version_minor(props.api_version),
             vk::api_version_patch(props.api_version)));
+        out.push_str(&format!("driver: version={}.{}.{} type={:?}\n",
+            dv >> 22, (dv >> 12) & 0x3ff, dv & 0xfff, props.device_type));
         let exts = instance.enumerate_device_extension_properties(phys).unwrap_or_default();
         let has = |n: &str| exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()).to_str() == Ok(n));
         out.push_str(&format!("as={} ray_query={} rt_pipeline={}\n",
@@ -133,6 +153,9 @@ pub extern "system" fn Java_com_example_actrt_RtNative_rtInit(
     let res = unsafe { probe_device() };
     match res {
         Ok(s) => {
+            if let Ok(mut slot) = DEVICE_INFO.lock() {
+                *slot = Some(s.clone());
+            }
             log(ANDROID_LOG_INFO, &format!("rtInit ok:\n{}", s));
             match unsafe { rt::Rt::new() } {
                 Ok(r) => {
@@ -154,6 +177,20 @@ pub extern "system" fn Java_com_example_actrt_RtNative_rtInit(
             1
         }
     }
+}
+
+/// 返回 rtInit 时探测到的设备与驱动信息；未初始化时返回空串。
+/// 旧版 .so 没有这个符号，Java 侧调用时必须捕获 UnsatisfiedLinkError。
+#[no_mangle]
+pub extern "system" fn Java_com_example_actrt_RtNative_rtDeviceInfo(
+    env: *mut c_void, _this: *mut c_void,
+) -> *mut c_void {
+    let text = DEVICE_INFO
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_default();
+    unsafe { new_string_utf(env, &text) }
 }
 
 #[no_mangle]

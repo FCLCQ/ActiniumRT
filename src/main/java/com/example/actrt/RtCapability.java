@@ -110,7 +110,8 @@ public final class RtCapability {
                     "未检测到 Actinium 的运行期类，相机矩阵可能退回玩家视点近似值");
         }
         enforceDisabledState();
-        System.out.println("[ActiniumRT] env: os=" + os + " arch=" + arch + " " + summaryLine());
+        System.out.println("[ActiniumRT] env: os=" + os + " arch=" + arch + " " + summaryLine()
+                + " device=" + deviceSummary());
         writeReport();
     }
 
@@ -211,6 +212,27 @@ public final class RtCapability {
         return !os.contains("android");
     }
 
+    /** 设备名与驱动版本的一行摘要；原生库没有 rtDeviceInfo 时给出说明。 */
+    public static String deviceSummary() {
+        String info = deviceInfo();
+        for (String line : info.split("\n")) {
+            String t = line.trim();
+            if (t.startsWith("device:") || t.startsWith("driver:")) return t;
+        }
+        return info.isEmpty() ? "未知" : info.trim();
+    }
+
+    /** 原生探测文本，失败时返回说明文字而不是抛出。 */
+    private static String deviceInfo() {
+        try {
+            String s = RtNative.rtDeviceInfo();
+            return s == null ? "" : s;
+        } catch (Throwable t) {
+            // 旧版 .so 不含该符号，退化为提示，不影响其它功能。
+            return "设备信息不可用（原生库未提供 rtDeviceInfo）";
+        }
+    }
+
     private static boolean tmpDirWritable() {
         File dir = new File(System.getProperty("java.io.tmpdir", "."));
         try {
@@ -289,7 +311,12 @@ public final class RtCapability {
                     for (Issue i : ISSUES) w.println("  " + i);
                 }
                 w.println();
-                w.println("Vulkan 设备名与 ray_query / acceleration_structure 支持情况由原生库打印，");
+                w.println("原生探测（Vulkan 设备与驱动）：");
+                for (String line : deviceInfo().split("\n")) {
+                    if (!line.trim().isEmpty()) w.println("  " + line.trim());
+                }
+                w.println();
+                w.println("若上面没有设备信息，见游戏日志 ActiniumRT 标签下以 'rtInit ok:' 开头的多行文本。");
                 w.println("见游戏日志中 ActiniumRT 标签下以 'rtInit ok:' 开头的多行文本。");
             }
         } catch (Throwable ignored) {

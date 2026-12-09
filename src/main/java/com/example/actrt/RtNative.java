@@ -68,6 +68,12 @@ public final class RtNative {
                                               FloatBuffer lights, int lightCount, ByteBuffer outLight,
                                               int staticRevision);
 
+    /**
+     * 返回 rtInit 时探测到的设备与驱动信息（设备名、厂商、Vulkan 版本、驱动版本、设备类型、
+     * 光追扩展支持情况）。旧版 .so 没有这个符号，调用方必须捕获异常并退回占位文本。
+     */
+    public static native String rtDeviceInfo();
+
     public static native void rtResize(int width, int height);
     public static native void rtShutdown();
 }
