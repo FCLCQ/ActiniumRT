@@ -121,15 +121,16 @@ unsafe fn probe_device() -> Result<String, String> {
     if let Some(&phys) = physs.first() {
         let props = instance.get_physical_device_properties(phys);
         let name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy();
-        // driverVersion 按 Vulkan 约定的 22/10/10 位打包，不是按语义化版本。
+        // driverVersion is implementation-defined. Keep the raw value and label the
+        // common 22/10/10 split as a diagnostic hint rather than a universal encoding.
         let dv = props.driver_version;
         out.push_str(&format!("device: {} vendor=0x{:04x} api={}.{}.{}\n",
             name, props.vendor_id,
             vk::api_version_major(props.api_version),
             vk::api_version_minor(props.api_version),
             vk::api_version_patch(props.api_version)));
-        out.push_str(&format!("driver: version={}.{}.{} type={:?}\n",
-            dv >> 22, (dv >> 12) & 0x3ff, dv & 0xfff, props.device_type));
+        out.push_str(&format!("driver: raw=0x{:08x} packed22_10_10={}.{}.{} type={:?}\n",
+            dv, dv >> 22, (dv >> 12) & 0x3ff, dv & 0xfff, props.device_type));
         let exts = instance.enumerate_device_extension_properties(phys).unwrap_or_default();
         let has = |n: &str| exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()).to_str() == Ok(n));
         out.push_str(&format!("as={} ray_query={} rt_pipeline={}\n",
@@ -290,7 +291,7 @@ pub extern "system" fn Java_com_example_actrt_RtNative_rtShadowWorldTri(
             TRI_CALLS += 1;
             TRI_SCENE_NS += (te - ts).as_nanos() as u64;
             TRI_RENDER_NS += (tr - te).as_nanos() as u64;
-            if TRI_CALLS % 30 == 0 {
+            if TRI_CALLS % 300 == 0 {
                 log(ANDROID_LOG_INFO, &format!(
                     "tri perf: scene={:.2}ms render={:.2}ms verts={}",
                     TRI_SCENE_NS as f64 / 1e6 / TRI_CALLS as f64,

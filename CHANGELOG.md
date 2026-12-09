@@ -23,9 +23,18 @@
 - 原生日志不再无条件写入游戏实例根目录：只有设置 `ACTRT_LOG` 环境变量时才写文件，否则只进
   logcat。此前一次会话会在实例目录留下上万行、1 MB 以上的 `actrt-native.log`。
 - 原生的每帧性能统计从每 30 帧一次降到每 300 帧一次；需要逐帧数据时用配置项 `debugStats`，
-  Java 侧会输出构建与原生耗时。
+  Java 侧会输出构建与原生耗时。`lib.rs` 里另一处 `tri perf` 同样降到 300 帧。
+- `release` 配置（`panic`、`opt-level`、`strip`）从两个成员 crate 移到 workspace 根。此前 Cargo
+  忽略成员内的这一段并告警，`strip` 未生效，CI 回写的 `libactrt.so` 因此从 435 KB 涨到 768 KB；
+  移到根目录后本机 release 构建由 684,208 字节降到 466,080 字节。
+- `driverVersion` 改为同时输出原始值与 22/10/10 拆分提示。该字段的编码由厂商定义，不能当作
+  通用格式。
+- 诊断摘要同时给设备行与驱动行，此前只回第一行。
 
 工程：
+
+- CI 的 `mod-build` 改为依赖 `native-build` 并下载本次流水线构建的 `.so`，避免 push 时 jar 打包到
+  源码提交之前的旧原生库；PR 仍走不构建原生的轻量路径。
 
 - 框架与本体分为两个源码树与两个 Rust crate，编译打包成一个 jar，模组容器只有 `actrt`。
 - `scripts/check-jni.py` 校验 Java 的 native 声明与 `.so` 导出符号一致，防止改名导致运行时

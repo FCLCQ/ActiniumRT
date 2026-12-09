@@ -7,3 +7,10 @@ members = ["rt", "fx"]
 #   fx -> libactfx.so (compute-effect framework)
 # They keep separate libraries because each one owns its own Vulkan device code and JNI
 # symbol set; sharing one .so would require rebuilding both on every change to either.
+
+# Release profiles apply only at the workspace root. Keeping these settings in the
+# member manifests makes Cargo ignore them and emit a profile-ignored warning.
+[profile.release]
+panic = "abort"
+opt-level = "s"
+strip = true

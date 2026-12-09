@@ -9,8 +9,3 @@ ash = "0.38.0"
 [lib]
 name = "actfx"
 crate-type = ["cdylib"]
-
-[profile.release]
-panic = "abort"
-opt-level = "s"
-strip = true

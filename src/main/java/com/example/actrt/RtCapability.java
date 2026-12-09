@@ -215,10 +215,15 @@ public final class RtCapability {
     /** 设备名与驱动版本的一行摘要；原生库没有 rtDeviceInfo 时给出说明。 */
     public static String deviceSummary() {
         String info = deviceInfo();
+        StringBuilder summary = new StringBuilder();
         for (String line : info.split("\n")) {
             String t = line.trim();
-            if (t.startsWith("device:") || t.startsWith("driver:")) return t;
+            if (t.startsWith("device:") || t.startsWith("driver:")) {
+                if (summary.length() > 0) summary.append(' ');
+                summary.append(t);
+            }
         }
+        if (summary.length() > 0) return summary.toString();
         return info.isEmpty() ? "未知" : info.trim();
     }
 
