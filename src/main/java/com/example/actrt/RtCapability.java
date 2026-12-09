@@ -316,8 +316,7 @@ public final class RtCapability {
                     if (!line.trim().isEmpty()) w.println("  " + line.trim());
                 }
                 w.println();
-                w.println("若上面没有设备信息，见游戏日志 ActiniumRT 标签下以 'rtInit ok:' 开头的多行文本。");
-                w.println("见游戏日志中 ActiniumRT 标签下以 'rtInit ok:' 开头的多行文本。");
+                w.println("若上面没有设备信息，见 logcat 里 ActiniumRT 标签下以 'rtInit ok:' 开头的多行文本。");
             }
         } catch (Throwable ignored) {
         }
