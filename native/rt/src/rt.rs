@@ -864,7 +864,9 @@ impl Rt {
         self.perf_frames += 1;
         self.perf_dispatch_ns += (t1 - t0).as_nanos() as u64;
         self.perf_readback_ns += (std::time::Instant::now() - t1).as_nanos() as u64;
-        if self.perf_frames % 30 == 0 {
+        // Java 侧在 debugStats 打开时已经输出构建与原生耗时，这里只是兜底，
+        // 因此把频率降到每 300 帧一次，避免刷满 logcat。
+        if self.perf_frames % 300 == 0 {
             let d = self.perf_dispatch_ns as f64 / 1e6 / self.perf_frames as f64;
             let r = self.perf_readback_ns as f64 / 1e6 / self.perf_frames as f64;
             crate::log(crate::ANDROID_LOG_INFO,

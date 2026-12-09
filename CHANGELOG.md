@@ -18,6 +18,13 @@
 - 环境下限自检：架构、`libvulkan.so`、临时目录、原生库、Iris、Actinium 逐项检查；硬失败时自动
   关闭功能、把开关置灰并改写配置，写出 `config/actrt-diagnostics.txt`，不影响游戏启动。
 
+修复：
+
+- 原生日志不再无条件写入游戏实例根目录：只有设置 `ACTRT_LOG` 环境变量时才写文件，否则只进
+  logcat。此前一次会话会在实例目录留下上万行、1 MB 以上的 `actrt-native.log`。
+- 原生的每帧性能统计从每 30 帧一次降到每 300 帧一次；需要逐帧数据时用配置项 `debugStats`，
+  Java 侧会输出构建与原生耗时。
+
 工程：
 
 - 框架与本体分为两个源码树与两个 Rust crate，编译打包成一个 jar，模组容器只有 `actrt`。

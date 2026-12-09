@@ -44,6 +44,17 @@ Java 8 时代的实现，产出字节码也面向 Java 8）。两者通过 `JAVA
 原生库只构建 `aarch64-linux-android`，需要 Android NDK 的 clang 链接器；`native/` 是 cargo
 workspace，`cargo check --workspace` 可在普通桌面环境验证两个 crate。
 
+## 调试日志
+
+原生侧默认只写 logcat（标签 `ActiniumRT`），不会在游戏目录生成文件。需要留存时设置环境变量
+`ACTRT_LOG` 指向目标文件，例如：
+
+```
+ACTRT_LOG=/sdcard/actrt-native.log
+```
+
+逐帧耗时由配置项 `debugStats` 控制，Java 侧每 60 帧输出一次构建与原生耗时。
+
 ## 目录
 
 ```

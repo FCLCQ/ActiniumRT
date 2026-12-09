@@ -57,23 +57,25 @@ const ANDROID_LOG_ERROR: i32 = 6;
 const RTLD_NOW: i32 = 2;
 
 
-fn write_cwd_log(msg: &str) {
+/// 日志文件路径：只有设置了环境变量 `ACTRT_LOG` 才写文件，否则只进 logcat。
+/// 以前会无条件写到游戏实例根目录，一次会话能留下上万行、1 MB 以上的日志，
+/// 玩家既不知道该看也不知道能删；调试时由运行者显式指定路径。
+fn log_path() -> Option<&'static std::path::Path> {
+    static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| std::env::var_os("ACTRT_LOG").map(std::path::PathBuf::from))
+        .as_deref()
+}
+
+fn write_file_log(msg: &str) {
     use std::io::Write;
-    let candidates = [
-        "actrt-native.log",
-        "/storage/emulated/0/FCL/.minecraft/versions/Outlands/actrt-native.log",
-        "/data/user/0/com.tungsten.fcl/cache/fclauncher/actrt-native/actrt-native.log",
-    ];
-    for p in candidates {
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
-            let _ = writeln!(f, "{}", msg);
-            break;
-        }
+    let Some(path) = log_path() else { return };
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{}", msg);
     }
 }
 
 pub(crate) fn log(level: i32, msg: &str) {
-    write_cwd_log(msg);
+    write_file_log(msg);
     let tag = CString::new("ActiniumRT").unwrap();
     if let Ok(text) = CString::new(msg) {
         unsafe { __android_log_write(level, tag.as_ptr(), text.as_ptr()); }
