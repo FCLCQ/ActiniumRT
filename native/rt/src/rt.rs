@@ -92,6 +92,9 @@ pub struct Rt {
     pub light_out_mem: vk::DeviceMemory,
     pub light_read_buffer: vk::Buffer,
     pub light_read_mem: vk::DeviceMemory,
+    pub light_grid_buffer: vk::Buffer,
+    pub light_grid_mem: vk::DeviceMemory,
+    pub light_grid_cap: usize,
 }
 
 type PfnGipa = unsafe extern "system" fn(vk::Instance, *const c_char) -> Option<unsafe extern "system" fn()>;
@@ -198,6 +201,8 @@ impl Rt {
             vp_cur_buffer: vk::Buffer::null(), vp_cur_mem: vk::DeviceMemory::null(),
             light_out_buffer: vk::Buffer::null(), light_out_mem: vk::DeviceMemory::null(),
             light_read_buffer: vk::Buffer::null(), light_read_mem: vk::DeviceMemory::null(),
+            light_grid_buffer: vk::Buffer::null(), light_grid_mem: vk::DeviceMemory::null(),
+            light_grid_cap: 0,
             cam_valid: false, render_frame: 0,
         })
     }
@@ -555,13 +560,17 @@ impl Rt {
             vk::DescriptorSetLayoutBinding::default().binding(11)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE),
+            // binding 12：光照网格（头部 8 个 float + 每格一个打包值）。
+            vk::DescriptorSetLayoutBinding::default().binding(12)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE),
         ];
         self.desc_layout = self.device.create_descriptor_set_layout(
             &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None)
             .map_err(|e| format!("dsl {:?}", e))?;
         let sizes = [
             vk::DescriptorPoolSize::default().ty(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR).descriptor_count(1),
-            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(12),
+            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(13),
         ];
         self.desc_pool = self.device.create_descriptor_pool(
             &vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None)
@@ -587,6 +596,29 @@ impl Rt {
         let pipes = self.device.create_compute_pipelines(vk::PipelineCache::null(), &ci, None)
             .map_err(|(_, e)| format!("pipeline {:?}", e))?;
         self.pipeline = pipes[0];
+        Ok(())
+    }
+
+    /// 上传光照网格（头部 8 个 float + 每格一个打包值）。缓冲区为 host visible，
+    /// 只在静态几何重建时调用一次。
+    pub unsafe fn set_light_grid(&mut self, data: &[f32]) -> Result<(), String> {
+        if data.len() <= 8 { return Err("light grid too small".into()); }
+        let bytes = data.len() * 4;
+        if self.light_grid_cap < bytes {
+            for (b, m) in [(self.light_grid_buffer, self.light_grid_mem)] {
+                if b != vk::Buffer::null() { self.device.destroy_buffer(b, None); }
+                if m != vk::DeviceMemory::null() { self.device.free_memory(m, None); }
+            }
+            let (b, m) = self.create_host_buffer(bytes as u64, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+            self.light_grid_buffer = b;
+            self.light_grid_mem = m;
+            self.light_grid_cap = bytes;
+            self.desc_dirty = true;
+        }
+        let ptr = self.device.map_memory(self.light_grid_mem, 0, bytes as u64, vk::MemoryMapFlags::empty())
+            .map_err(|e| format!("map grid {:?}", e))?;
+        std::ptr::copy_nonoverlapping(data.as_ptr() as *const u8, ptr as *mut u8, bytes);
+        self.device.unmap_memory(self.light_grid_mem);
         Ok(())
     }
 
@@ -719,6 +751,9 @@ impl Rt {
         let lobuf = [vk::DescriptorBufferInfo::default()
             .buffer(if self.light_out_buffer != vk::Buffer::null() { self.light_out_buffer } else { self.out_buffer })
             .offset(0).range((w * h * 4) as u64)];
+        let gbuf = [vk::DescriptorBufferInfo::default()
+            .buffer(if self.light_grid_buffer != vk::Buffer::null() { self.light_grid_buffer } else { self.depth_buffer })
+            .offset(0).range(vk::WHOLE_SIZE)];
         let vpcbuf = [vk::DescriptorBufferInfo::default()
             .buffer(if self.vp_cur_buffer != vk::Buffer::null() { self.vp_cur_buffer } else { self.depth_buffer })
             .offset(0).range(64)];
@@ -749,6 +784,8 @@ impl Rt {
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&vpcbuf).descriptor_count(1),
             vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(11)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&vbuf4).descriptor_count(1),
+            vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(12)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&gbuf).descriptor_count(1),
         ];
         self.device.update_descriptor_sets(&writes, &[]);
         self.desc_dirty = false;

@@ -134,6 +134,18 @@ public final class RtPass {
                             + " thirdPerson=" + mc.gameSettings.thirdPersonView);
                 }
                 if (SceneGeometry.vertexCount <= 0) return;
+                // 光照网格只在静态几何重建后变化，单独上传一次。
+                if (SceneGeometry.takeLightGridDirty()) {
+                    FloatBuffer grid = SceneGeometry.lightGrid();
+                    if (grid != null) {
+                        try {
+                            RtNative.rtSetLightGrid(grid, SceneGeometry.lightGridCellCount() + 8);
+                        } catch (Throwable t) {
+                            // 旧版 .so 没有该符号：保持原有行为，下次构建再试。
+                            SceneGeometry.markLightGridDirty();
+                        }
+                    }
+                }
                 shadowOut.clear();
                 lightOut.clear();
                 rc = RtNative.rtShadowWorldTri(hw, hh, shadowDepthDummy, verts,

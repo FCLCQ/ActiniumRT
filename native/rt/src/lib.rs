@@ -196,6 +196,34 @@ pub extern "system" fn Java_com_example_actrt_RtNative_rtDeviceInfo(
     unsafe { new_string_utf(env, &text) }
 }
 
+/// 上传 MC 光照网格：头部 8 个 float（origin xyz、dims xyz、valid、保留），随后每格一个
+/// 位打包值 blockLevel | (skyLevel << 4)。只在静态几何重建后调用。
+#[no_mangle]
+pub extern "system" fn Java_com_example_actrt_RtNative_rtSetLightGrid(
+    env: *mut c_void, _this: *mut c_void, grid_obj: *mut c_void, float_count: i32,
+) -> i32 {
+    if float_count <= 8 { return 2; }
+    let ptr = unsafe { direct_buffer_address(env, grid_obj) };
+    if ptr.is_null() {
+        log(ANDROID_LOG_ERROR, "rtSetLightGrid: null buffer");
+        return 3;
+    }
+    let data = unsafe { std::slice::from_raw_parts(ptr as *const f32, float_count as usize) };
+    let mut guard = RT.lock().unwrap();
+    match guard.0.as_mut() {
+        Some(r) => unsafe {
+            match r.set_light_grid(data) {
+                Ok(()) => 0,
+                Err(e) => {
+                    log(ANDROID_LOG_ERROR, &format!("set_light_grid: {}", e));
+                    1
+                }
+            }
+        },
+        None => 7,
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_example_actrt_RtNative_rtResize(
     _env: *mut c_void, _this: *mut c_void, _w: i32, _h: i32,

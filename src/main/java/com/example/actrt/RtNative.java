@@ -74,6 +74,9 @@ public final class RtNative {
      */
     public static native String rtDeviceInfo();
 
+    /** 上传 MC 光照网格（头部 8 个 float + 每格一个打包值）。旧版 .so 没有该符号，调用方需捕获。 */
+    public static native int rtSetLightGrid(FloatBuffer grid, int floatCount);
+
     public static native void rtResize(int width, int height);
     public static native void rtShutdown();
 }

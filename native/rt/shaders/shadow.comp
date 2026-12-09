@@ -17,6 +17,8 @@ layout(binding = 8) readonly buffer LightBuf { vec4 lights[]; } lb;
 // packed additive light output (RGBA8 in one uint, little endian)
 layout(binding = 9) writeonly buffer LightOut { uint lightOut[]; } lo;
 layout(binding = 10) readonly buffer CurVP { mat4 vp; } cvp;
+// MC 光照网格：头部 8 个 float（origin xyz、dims xyz、valid、保留），随后每格一个位打包值。
+layout(binding = 12) readonly buffer LightGrid { float cells[]; } g;
 
 layout(push_constant) uniform PC {
     mat4 invVP;
@@ -25,6 +27,19 @@ layout(push_constant) uniform PC {
     ivec4 size;    // xy = resolution, z = soft shadow samples, w = AO strength * 1000 (0 = off)
     uvec4 extra;   // x = AO ray count, y = history blend * 1000, z = frame, w = light count
 } pc;
+
+// 命中点所在方块格的 MC 光照：x = 方块光亮度，y = 天空光亮度，均为 0.8^(15-level) 的近似。
+// 网格无效或超出范围时返回 (1,1)，表示不做过滤。
+vec2 mcLightAt(vec3 p) {
+    if (g.cells[6] < 0.5) return vec2(1.0);
+    ivec3 org = ivec3(int(g.cells[0]), int(g.cells[1]), int(g.cells[2]));
+    ivec3 dim = ivec3(int(g.cells[3]), int(g.cells[4]), int(g.cells[5]));
+    ivec3 c = ivec3(floor(p)) - org;
+    if (c.x < 0 || c.y < 0 || c.z < 0 || c.x >= dim.x || c.y >= dim.y || c.z >= dim.z) return vec2(1.0);
+    int idx = 8 + c.x + c.z * dim.x + c.y * dim.x * dim.z;
+    uint v = floatBitsToUint(g.cells[idx]);
+    return vec2(pow(0.8, 15.0 - float(v & 15u)), pow(0.8, 15.0 - float((v >> 4) & 15u)));
+}
 
 uint hashU(uint x) {
     x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16;
@@ -54,6 +69,8 @@ void main() {
     vec3 nrm = vec3(0.0, 1.0, 0.0);
     bool hasNormal = false;
     vec3 light = vec3(0.0);
+    // MC 自身的光照值：用来避免在 MC 已经很暗的地方再叠一层遮蔽。
+    vec2 mcL = vec2(1.0);
 
     rayQueryEXT rq;
     // Third person: the local player body lives in the shadow-only layer (0x04) so the
@@ -67,6 +84,7 @@ void main() {
     bool hasHit = rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
     if (hasHit) {
         hitPos = origin + dir * rayQueryGetIntersectionTEXT(rq, true);
+        mcL = mcLightAt(hitPos);
         vec4 clip = cvp.vp * vec4(hitPos, 1.0);
         if (clip.w > 1e-6) {
             winZ = clamp((clip.z / clip.w) * 0.5 + 0.5, 0.0, 1.0);
@@ -132,11 +150,15 @@ void main() {
                     aoHits++;
                 }
             }
-            vis *= 1.0 - (float(pc.size.w) / 1000.0) * (float(aoHits) / float(aos));
+            // 环境全黑时 AO 没有意义（没有光可遮蔽），门控后避免在洞穴里二次压暗。
+            float aoGate = min(1.0, max(mcL.x, mcL.y) * 1.2);
+            vis *= 1.0 - (float(pc.size.w) / 1000.0) * aoGate * (float(aoHits) / float(aos));
         }
 
         // ---- sun soft shadow ----
-        if (strength > 0.001) {
+        // 天空光为 0 的格收不到阳光，跳过射线的同时也不再压暗。
+        float skyGate = mcL.y;
+        if (strength > 0.001 && skyGate > 0.02) {
             vec3 s = normalize(pc.sunDir.xyz);
             vec3 up = abs(s.y) > 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
             vec3 t1 = normalize(cross(s, up));
@@ -162,7 +184,7 @@ void main() {
                 }
             }
             if (hits > 0) {
-                vis *= 1.0 - strength * (float(hits) / float(samples));
+                vis *= 1.0 - strength * skyGate * (float(hits) / float(samples));
                 vis = max(vis, 0.35);
             }
         }

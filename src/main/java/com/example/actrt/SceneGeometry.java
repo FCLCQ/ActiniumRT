@@ -71,6 +71,13 @@ public final class SceneGeometry {
     private static volatile boolean staticDirty = true;
     private static int lastBaseX, lastBaseY, lastBaseZ;
 
+    /** 光照网格：头部 8 个 float（origin xyz、dims xyz、valid、保留），随后每格一个 float，
+     *  位模式为 blockLevel | (skyLevel << 4)。只在静态几何重建时刷新。 */
+    private static FloatBuffer lightGrid;
+    private static int lightGridSize;
+    private static boolean lightGridDirty;
+    private static int gridSx, gridSy, gridSz;
+
     private SceneGeometry() {}
 
     private static void put(float v) {
@@ -1057,6 +1064,28 @@ public final class SceneGeometry {
         }
     }
 
+    /** 光照网格（含 8 个 float 头部）；从未构建过时返回 null。 */
+    public static FloatBuffer lightGrid() {
+        return lightGrid;
+    }
+
+    /** 网格格数，不含头部。 */
+    public static int lightGridCellCount() {
+        return lightGridSize;
+    }
+
+    /** 网格自上次上传后是否变化；读取即清除标记。 */
+    public static boolean takeLightGridDirty() {
+        boolean d = lightGridDirty;
+        lightGridDirty = false;
+        return d;
+    }
+
+    /** 上传失败（旧版 .so 没有该符号）时重新标脏，下次再试。 */
+    public static void markLightGridDirty() {
+        lightGridDirty = true;
+    }
+
     /** 静态方块面片集合的单调计数器；数值变化时原生侧重建其 BLAS。 */
     public static int staticRevision() {
         return staticRevision;
@@ -1094,6 +1123,19 @@ public final class SceneGeometry {
             staticRevision++;
             stagingSize = 0;
             transSize = 0;
+            gridSx = 2 * r + 1;
+            gridSy = 2 * ry + 1;
+            gridSz = 2 * r + 1;
+            int cells = gridSx * gridSy * gridSz;
+            if (lightGrid == null || lightGrid.capacity() < cells + 8) {
+                lightGrid = BufferUtils.createFloatBuffer(cells + 8);
+            }
+            lightGrid.clear();
+            lightGrid.put(0f).put(0f).put(0f);              // origin，填完方块循环后回写
+            lightGrid.put((float) gridSx).put((float) gridSy).put((float) gridSz);
+            lightGrid.put(0f).put(0f);                      // valid / 保留
+            for (int i = 0; i < cells; i++) lightGrid.put(0f);
+            lightGridDirty = true;
             SceneLights.setPlayer(player.posX, player.posY, player.posZ);
             SceneLights.resetBlocks();
         }
@@ -1102,6 +1144,14 @@ public final class SceneGeometry {
                 for (int dy = -ry; dy <= ry; dy++) {
                     BlockPos pos = base.add(dx, dy, dz);
                     if (!world.isBlockLoaded(pos)) continue;
+                    // 光照网格先于几何采样：空气格也要有值，主射线命中的面可能落在相邻空气格。
+                    {
+                        int combined = world.getLightFromNeighbors(pos);
+                        int blockLevel = (combined >> 4) & 0xF;
+                        int skyLevel = (combined >> 20) & 0xF;
+                        int gi = 8 + (dx + r) + (dz + r) * gridSx + (dy + ry) * gridSx * gridSz;
+                        lightGrid.put(gi, Float.intBitsToFloat(blockLevel | (skyLevel << 4)));
+                    }
                     IBlockState state = world.getBlockState(pos);
                     Block block = state.getBlock();
                     if (block == Blocks.AIR) continue;
@@ -1180,6 +1230,12 @@ public final class SceneGeometry {
             lastBaseX = base.getX(); lastBaseY = base.getY(); lastBaseZ = base.getZ();
             hasStatic = true;
             staticDirty = false;
+            lightGrid.put(0, (float) base.getX());
+            lightGrid.put(1, (float) base.getY());
+            lightGrid.put(2, (float) base.getZ());
+            lightGrid.put(6, 1f);                            // valid
+            lightGridSize = gridSx * gridSy * gridSz;
+            lightGridDirty = true;
         }
 
         // 附近实体：生物使用摆好姿势的模型部件，其余使用 AABB
