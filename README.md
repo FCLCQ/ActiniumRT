@@ -32,10 +32,14 @@ Outlands 加载器与 Actinium 渲染栈之上。仓库同时包含支撑它的 
 ## 构建
 
 ```
-JAVA_HOME=<jdk25> JAVA8_HOME=<jdk8> ./gradlew build     # jar -> build/libs/actrt-<版本>.jar
-./scripts/build-native.sh                                # shader -> SPIR-V -> 两个 .so -> 资源目录
-python3 scripts/check-jni.py                             # 校验 Java native 声明与 .so 导出符号一致
+JAVA_HOME=<jdk25> JAVA8_HOME=<jdk8> ./scripts/build-mod.sh   # jar -> build/libs/actrt-<版本>.jar
+./scripts/build-native.sh                                    # shader -> SPIR-V -> 两个 .so -> 资源目录
+python3 scripts/check-jni.py                                 # 校验 Java native 声明与 .so 导出符号一致
 ```
+
+本地构建默认复用 Gradle daemon，改动后的一次增量构建约 4 秒（新起 JVM 约 15 秒）。首次构建需要
+下载 1.12.2 的客户端与服务端 jar 并完成合并与重映射，约 10 分钟，之后走缓存。`--no-daemon` 或
+`GRADLE_NO_DAEMON=1` 可强制单次进程，CI 就是这样跑的；清理常驻进程用 `./gradlew --stop`。
 
 Gradle 用 JDK 25 运行；编译 MC 1.12.2 需要一个 Java 8 toolchain（重映射器与 1.12.2 工具链是
 Java 8 时代的实现，产出字节码也面向 Java 8）。两者通过 `JAVA25_HOME` / `JAVA8_HOME` 传入，
