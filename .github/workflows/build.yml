@@ -48,6 +48,8 @@ jobs:
         run: |
           sudo apt-get install -y -qq binutils
           python3 scripts/check-jni.py --verbose
+      - name: shader 与原生绑定契约
+        run: python3 scripts/check-shader-layout.py
 
   mod-build:
     name: 构建模组 jar
