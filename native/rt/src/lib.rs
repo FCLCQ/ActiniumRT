@@ -240,6 +240,24 @@ pub extern "system" fn Java_com_example_actrt_RtNative_rtSetLightGrid(
     }
 }
 
+/// 原生侧耗时：返回 `dispatch_us << 32 | readback_us` 的均值（累计值除以帧数）。
+/// 没有数据时返回 0。
+#[no_mangle]
+pub extern "system" fn Java_com_example_actrt_RtNative_rtTimings(
+    _env: *mut c_void, _this: *mut c_void,
+) -> i64 {
+    let guard = RT.lock().unwrap();
+    match guard.0.as_ref() {
+        Some(r) if r.perf_frames > 0 => {
+            let frames = r.perf_frames as u64;
+            let dispatch_us = (r.perf_dispatch_ns / frames) / 1000;
+            let readback_us = (r.perf_readback_ns / frames) / 1000;
+            ((dispatch_us << 32) | (readback_us & 0xFFFF_FFFF)) as i64
+        }
+        _ => 0,
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_example_actrt_RtNative_rtResize(
     _env: *mut c_void, _this: *mut c_void, _w: i32, _h: i32,

@@ -29,9 +29,22 @@ RenderDoc.enableVulkanImplicitLayer() -> boolean
 
 接入点：
 
-- `RtPass.renderShadowNow` 外层包 `Profiler.zone("actrt.pass")`，在 Actinium 的 Tracy 时间轴上
-  与地形、实体、合成的区间并列显示；
-- 每次 pass 结束写两个数值：`actrt.nativeMs`（原生耗时）、`actrt.vertices`（场景顶点数）；
+- `RtPass.renderShadowNow` 外层包 `Profiler.zone("actrt.pass")`，几何构建单独包一层
+  `actrt.build`，在 Actinium 的 Tracy 时间轴上与地形、实体、合成的区间并列显示；
+- 每次 pass 结束写以下数值指标（均为 long，单位微秒或计数）：
+
+| 指标 | 含义 |
+|---|---|
+| `actrt.buildUs` | Java 侧场景几何构建耗时 |
+| `actrt.nativeUs` | 原生调用总耗时（含 dispatch 与回读） |
+| `actrt.frameUs` | 上面两项之和，即这一 pass 实际占用 |
+| `actrt.dispatchUs` | 原生侧 compute 分发均值（`rtTimings()` 高 32 位） |
+| `actrt.readbackUs` | 原生侧回读均值（`rtTimings()` 低 32 位） |
+| `actrt.vertices` | 场景顶点数 |
+| `actrt.lights` | 本帧点光源数量 |
+| `actrt.gridCells` | 光照网格格数 |
+
+- 光照网格上传成功时发一个离散标记 `actrt.gridUpload`，用于对照"卡顿是否发生在重建帧"；
 - 依赖仓库：`https://repo.morphismmc.net/releases`，组 `net.morphismmc.jgdt`，
   模块 `profiler` / `renderdoc` / `tracy`（版本 `0.1.0`，tracy 为 `0.15.0-0.1.0`）。
 

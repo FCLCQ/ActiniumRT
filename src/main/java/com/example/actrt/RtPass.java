@@ -140,7 +140,10 @@ public final class RtPass {
             int rc;
             {
                 long t0 = System.nanoTime();
-                FloatBuffer verts = SceneGeometry.build(mc);
+                FloatBuffer verts;
+                try (RtJgdt.Scope ignored2 = RtJgdt.zone("actrt.build")) {
+                    verts = SceneGeometry.build(mc);
+                }
                 long t1 = System.nanoTime();
                 // 只在规模明显变化时打印：一次性打印会让日志长期停在首帧的数字上，
                 // 与后来的配置（例如改过阴影半径）对不上。
@@ -161,6 +164,7 @@ public final class RtPass {
                             lastGridUploadRc = RtNative.rtSetLightGrid(
                                     grid, SceneGeometry.lightGridCellCount() + 8);
                             gridUploads++;
+                            RtJgdt.mark("actrt.gridUpload");
                             if (lastGridUploadRc != 0) SceneGeometry.markLightGridDirty();
                         } catch (Throwable t) {
                             // 旧版 .so 没有该符号：保持原有行为，下次构建再试。
@@ -245,8 +249,22 @@ public final class RtPass {
         } catch (Throwable t) {
             once("renderShadowNow failed: " + t);
         } finally {
-            RtJgdt.plot("actrt.nativeMs", lastNativeNs / 1000L);
+            RtJgdt.plot("actrt.buildUs", lastBuildNs / 1000L);
+            RtJgdt.plot("actrt.nativeUs", lastNativeNs / 1000L);
+            RtJgdt.plot("actrt.frameUs", (lastBuildNs + lastNativeNs) / 1000L);
             RtJgdt.plot("actrt.vertices", SceneGeometry.vertexCount);
+            RtJgdt.plot("actrt.lights", SceneLights.count);
+            RtJgdt.plot("actrt.gridCells", SceneGeometry.lightGridCellCount());
+            // 原生侧拆分：dispatch 与回读各占多少，只有原生知道
+            try {
+                long t = RtNative.rtTimings();
+                if (t != 0) {
+                    RtJgdt.plot("actrt.dispatchUs", (t >>> 32) & 0xFFFF_FFFFL);
+                    RtJgdt.plot("actrt.readbackUs", t & 0xFFFF_FFFFL);
+                }
+            } catch (Throwable ignored) {
+                // 旧版 .so 没有该符号
+            }
         }
     }
 
