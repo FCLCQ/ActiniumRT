@@ -145,7 +145,10 @@ impl Rt {
         let physs = instance.enumerate_physical_devices().map_err(|e| format!("phys {:?}", e))?;
         let phys = *physs.first().ok_or("no device")?;
         let qprops = instance.get_physical_device_queue_family_properties(phys);
-        let qfam = qprops.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE)).unwrap_or(0) as u32;
+        // 没有计算队列就明确失败：回退到队列族 0 可能选到不支持计算能力的族，之后的
+        // 命令池与 dispatch 都会在未定义行为上运行。
+        let qfam = qprops.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
+            .ok_or("设备没有计算队列")? as u32;
 
         let dev_exts = [
             ash::khr::acceleration_structure::NAME.as_ptr(),
