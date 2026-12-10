@@ -44,6 +44,13 @@ public class ActiniumRt {
         // 解到 JVM 的 tmpdir（FCL：/data/user/0/<pkg>/cache/fclauncher）。
         java.io.File configDir = new java.io.File(
                 System.getProperty("java.io.tmpdir", "."), "actrt-native");
+        // 可选：让 RenderDoc 的 Vulkan 隐式层生效，必须在原生 rtInit 建实例之前。
+        // 用 -Dactrt.renderdoc=true 开启；没有 RenderDoc 时返回 false，不影响启动。
+        if (Boolean.getBoolean("actrt.renderdoc")) {
+            boolean enabled = RtJgdt.enableRenderDocLayer();
+            LOG.warn("renderdoc layer enabled={}", enabled);
+            System.out.println("[ActiniumRT] renderdoc layer enabled=" + enabled);
+        }
         boolean ok = RtNative.ensureLoaded(configDir);
         LOG.warn("native loaded={} err={}", ok, RtNative.loadError());
         if (ok) {

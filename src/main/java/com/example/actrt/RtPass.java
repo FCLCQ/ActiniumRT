@@ -64,6 +64,13 @@ public final class RtPass {
     /** 每帧由 GUI 阶段（RenderGameOverlayEvent.Pre）调用一次。 */
     public static void renderShadowNow() {
         if (!RtConfig.enabled || !RtConfig.compositeDebug) return;
+        // 与 Actinium 的调试栈对接（DEBUG 产物才有），正式环境是空操作。
+        try (RtJgdt.Scope ignored = RtJgdt.zone("actrt.pass")) {
+            renderShadowNowInner();
+        }
+    }
+
+    private static void renderShadowNowInner() {
         if (!RtNative.isAvailable()) return;
         if (!RtCapability.nativeUsable()) return;
         Minecraft mc = Minecraft.getMinecraft();
@@ -237,6 +244,9 @@ public final class RtPass {
             }
         } catch (Throwable t) {
             once("renderShadowNow failed: " + t);
+        } finally {
+            RtJgdt.plot("actrt.nativeMs", lastNativeNs / 1000L);
+            RtJgdt.plot("actrt.vertices", SceneGeometry.vertexCount);
         }
     }
 
