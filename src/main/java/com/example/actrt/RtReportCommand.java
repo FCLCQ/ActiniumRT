@@ -33,7 +33,7 @@ public final class RtReportCommand extends CommandBase {
 
     @Override
     public String getUsage(ICommandSender sender) {
-        return "/actrt report";
+        return "/actrt report | /actrt geom";
     }
 
     @Override
@@ -65,6 +65,20 @@ public final class RtReportCommand extends CommandBase {
     @Override
     public void execute(MinecraftServer server, ICommandSender sender, String[] args)
             throws CommandException {
+        if (args.length > 0 && "geom".equalsIgnoreCase(args[0])) {
+            // 统计准星所指方块在静态几何中的三角形与各面分布，用来判断是否缺面。
+            net.minecraft.util.math.RayTraceResult hit =
+                    net.minecraft.client.Minecraft.getMinecraft().objectMouseOver;
+            if (hit == null || hit.getBlockPos() == null) {
+                sender.sendMessage(new TextComponentString("准星没有指向方块"));
+                return;
+            }
+            net.minecraft.util.math.BlockPos p = hit.getBlockPos();
+            String line = "block=" + p + " " + SceneGeometry.countTrianglesInBlock(p.getX(), p.getY(), p.getZ());
+            sender.sendMessage(new TextComponentString(line));
+            System.out.println("[ActiniumRT] geom: " + line);
+            return;
+        }
         if (args.length == 0 || !"report".equalsIgnoreCase(args[0])) {
             sender.sendMessage(new TextComponentString("用法：" + getUsage(sender)));
             return;

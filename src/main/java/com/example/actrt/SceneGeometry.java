@@ -1051,6 +1051,41 @@ public final class SceneGeometry {
         }
     }
 
+    /**
+     * 统计静态几何中落在给定方块 AABB 内的三角形，并按所在平面分类。
+     * 一个完整立方体应当给出 12 个三角形（6 个面 × 2），且每个平面各 2 个。
+     * 返回形如 "total=12 xmin=2 xmax=2 ymin=2 ymax=2 zmin=2 zmax=2" 的串。
+     */
+    public static String countTrianglesInBlock(int bx, int by, int bz) {
+        if (staging == null) return "no geometry";
+        final double e = 1e-3;
+        double x0 = bx - e, x1 = bx + 1 + e;
+        double y0 = by - e, y1 = by + 1 + e;
+        double z0 = bz - e, z1 = bz + 1 + e;
+        int total = 0, xmin = 0, xmax = 0, ymin = 0, ymax = 0, zmin = 0, zmax = 0;
+        for (int i = 0; i + 8 < stagingSize; i += 9) {
+            float ax = staging[i], ay = staging[i + 1], az = staging[i + 2];
+            float bx2 = staging[i + 3], by2 = staging[i + 4], bz2 = staging[i + 5];
+            float cx = staging[i + 6], cy = staging[i + 7], cz = staging[i + 8];
+            boolean inside = ax > x0 && ax < x1 && ay > y0 && ay < y1 && az > z0 && az < z1
+                    && bx2 > x0 && bx2 < x1 && by2 > y0 && by2 < y1 && bz2 > z0 && bz2 < z1
+                    && cx > x0 && cx < x1 && cy > y0 && cy < y1 && cz > z0 && cz < z1;
+            if (!inside) continue;
+            total++;
+            if (Math.abs(ax - bx) < e && Math.abs(bx2 - bx) < e && Math.abs(cx - bx) < e) xmin++;
+            else if (Math.abs(ax - (bx + 1)) < e && Math.abs(bx2 - (bx + 1)) < e
+                    && Math.abs(cx - (bx + 1)) < e) xmax++;
+            else if (Math.abs(ay - by) < e && Math.abs(by2 - by) < e && Math.abs(cy - by) < e) ymin++;
+            else if (Math.abs(ay - (by + 1)) < e && Math.abs(by2 - (by + 1)) < e
+                    && Math.abs(cy - (by + 1)) < e) ymax++;
+            else if (Math.abs(az - bz) < e && Math.abs(bz2 - bz) < e && Math.abs(cz - bz) < e) zmin++;
+            else if (Math.abs(az - (bz + 1)) < e && Math.abs(bz2 - (bz + 1)) < e
+                    && Math.abs(cz - (bz + 1)) < e) zmax++;
+        }
+        return "total=" + total + " xmin=" + xmin + " xmax=" + xmax
+                + " ymin=" + ymin + " ymax=" + ymax + " zmin=" + zmin + " zmax=" + zmax;
+    }
+
     /** 光照网格（含 8 个 float 头部）；从未构建过时返回 null。 */
     public static FloatBuffer lightGrid() {
         return lightGrid;
