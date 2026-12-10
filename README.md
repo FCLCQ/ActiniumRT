@@ -102,6 +102,14 @@ scripts/                          native 构建、模组构建、JNI 边界检�
 docs/                             架构、当前状态与问题记录
 ```
 
+## 维护优先级
+
+框架（`src/framework/java/fw/`、`native/fx/`）是**最高优先维护与优化对象**：它的价值与游戏版本
+无关，可复用到任何需要 JNI + Vulkan compute 的场合。光追本体是框架的第一个消费者。稳定面、
+新增效果步骤与回归要求见 [docs/framework-priority.md](docs/framework-priority.md)。
+
+框架的实机验证：进游戏执行 `/actrt fw`，应输出 `loaded=true initRc=0 passes=N`。
+
 ## 设计边界
 
 1. 框架（`fw.*`）不引用光追本体，可以被单独抽走；本体可以直接调用框架。

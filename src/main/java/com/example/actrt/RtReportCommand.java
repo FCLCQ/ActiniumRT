@@ -33,7 +33,7 @@ public final class RtReportCommand extends CommandBase {
 
     @Override
     public String getUsage(ICommandSender sender) {
-        return "/actrt report | /actrt geom";
+        return "/actrt report | /actrt geom | /actrt fw";
     }
 
     @Override
@@ -65,6 +65,27 @@ public final class RtReportCommand extends CommandBase {
     @Override
     public void execute(MinecraftServer server, ICommandSender sender, String[] args)
             throws CommandException {
+        if (args.length > 0 && "fw".equalsIgnoreCase(args[0])) {
+            // 框架（fw.*）是本仓库的最高优先维护对象，这里做一次真实设备的冒烟测试：
+            // 加载原生库、初始化设备、读回内置 pass 数量，不注册任何渲染事件。
+            StringBuilder sb = new StringBuilder("框架: ");
+            try {
+                boolean loaded = fw.NativeBridge.ensureLoaded();
+                sb.append("loaded=").append(loaded);
+                if (loaded) {
+                    int rc = fw.NativeBridge.init();
+                    sb.append(" initRc=").append(rc);
+                    if (rc == 0) sb.append(" passes=").append(fw.NativeBridge.passCount());
+                } else {
+                    sb.append(" err=").append(fw.NativeBridge.error());
+                }
+            } catch (Throwable t) {
+                sb.append(" 失败: ").append(t);
+            }
+            sender.sendMessage(new TextComponentString(sb.toString()));
+            System.out.println("[ActiniumRT] " + sb);
+            return;
+        }
         if (args.length > 0 && "geom".equalsIgnoreCase(args[0])) {
             // 统计准星所指方块在静态几何中的三角形与各面分布，用来判断是否缺面。
             net.minecraft.util.math.RayTraceResult hit =
