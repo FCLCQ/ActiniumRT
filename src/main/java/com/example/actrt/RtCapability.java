@@ -206,10 +206,9 @@ public final class RtCapability {
         for (String p : paths) {
             if (new File(p).exists()) return true;
         }
-        // 非 Android 宿主（桌面调试）把它放在库搜索路径上；这里按存在处理，
-        // 由原生 dlopen 报告真实错误。
-        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
-        return !os.contains("android");
+        // 只支持 Android。桌面宿主即使能找到 Vulkan 加载器，原生库也不为它构建
+        // （资源里只有 arm64 的 .so），Apple 端 MoltenVK 也没有 ray_query。
+        return false;
     }
 
     /** 设备名与驱动版本的一行摘要；原生库没有 rtDeviceInfo 时给出说明。 */

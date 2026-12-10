@@ -24,7 +24,9 @@ Outlands 加载器与 Actinium 渲染栈之上。仓库同时包含支撑它的 
 
 - Minecraft 1.12.2，仅客户端，装进 `mods/`
 - Outlands 加载器（运行需 JDK 25）与 [Actinium](https://github.com/Actinium-Dev/Actinium)
-- arm64 设备；系统 `libvulkan.so` 可加载
+- **仅 Android arm64**；系统 `libvulkan.so` 可加载。桌面（Windows/Linux）与 Apple（macOS/iOS）
+  不在支持范围：资源里只有 `arm64-v8a` 的原生库，且 MoltenVK 未暴露 `VK_KHR_ray_query`。
+  Android x86_64 设备与模拟器同样不在范围内，其 GPU 普遍无光追单元
 - GPU 需支持 `VK_KHR_acceleration_structure`、`VK_KHR_ray_query`、`VK_KHR_buffer_device_address`、
   `VK_KHR_deferred_host_operations` 与对应的特性
 - 深度对齐需要 Iris 的 deferred 管线，模组会安装并选中内置兼容包；其他光影包不受支持
