@@ -106,9 +106,12 @@ unsafe fn entry_from_system_loader() -> Option<ash::Entry> {
 
 unsafe fn probe_device() -> Result<String, String> {
     let entry = entry_from_system_loader().ok_or("no vulkan loader")?;
+    let loader = entry.try_enumerate_instance_version().ok().flatten()
+        .unwrap_or(vk::API_VERSION_1_0);
+    let api = std::cmp::min(loader, vk::API_VERSION_1_3);
     let app = vk::ApplicationInfo::default()
         .application_name(CStr::from_bytes_with_nul(b"actrt\0").unwrap())
-        .api_version(vk::make_api_version(0, 1, 3, 0));
+        .api_version(api);
     let instance = entry
         .create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)
         .map_err(|e| format!("create_instance: {:?}", e))?;
@@ -142,7 +145,10 @@ unsafe fn probe_device() -> Result<String, String> {
         let mut asf = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
         let mut rq = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
         let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut asf).push_next(&mut rq);
-        instance.get_physical_device_features2(phys, &mut f2);
+        // 用 KHR 入口：我们已启用 VK_KHR_get_physical_device_properties2，
+        // 在 1.0/1.1 的 loader 上核心入口可能不存在。
+        let props2 = ash::khr::get_physical_device_properties2::Instance::new(&entry, &instance);
+        props2.get_physical_device_features2(phys, &mut f2);
         out.push_str(&format!("features: as={} ray_query={}\n", asf.acceleration_structure == vk::TRUE, rq.ray_query == vk::TRUE));
     }
     instance.destroy_instance(None);

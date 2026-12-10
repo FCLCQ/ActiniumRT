@@ -133,9 +133,14 @@ impl Rt {
     pub unsafe fn new() -> Result<Rt, String> {
         let entry = system_entry()?;
 
+        // 不设版本门槛：取 loader 实际支持的版本（上限 1.3）。设备能力只由四个扩展与
+        // 三个特性决定，实例版本低不代表不能用光追扩展。
+        let loader = entry.try_enumerate_instance_version().ok().flatten()
+            .unwrap_or(vk::API_VERSION_1_0);
+        let api = std::cmp::min(loader, vk::API_VERSION_1_3);
         let app = vk::ApplicationInfo::default()
             .application_name(CStr::from_bytes_with_nul(b"actrt\0").unwrap())
-            .api_version(vk::make_api_version(0, 1, 3, 0));
+            .api_version(api);
         let inst_exts = [ash::khr::get_physical_device_properties2::NAME.as_ptr()];
         let instance = entry.create_instance(&vk::InstanceCreateInfo::default()
             .application_info(&app)

@@ -21,7 +21,7 @@ fi
 cd "$ROOT/native"
 
 for f in rt/shaders/*.comp fx/shaders/*.comp; do
-  glslangValidator -V --target-env vulkan1.3 -o "${f%.comp}.spv" "$f"
+  glslangValidator -V --target-env vulkan1.2 -o "${f%.comp}.spv" "$f"
 done
 
 cargo build --release --target aarch64-linux-android
