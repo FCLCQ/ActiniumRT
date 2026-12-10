@@ -300,6 +300,32 @@ public final class SceneGeometry {
      * 使阴影贴合真实的叶片/花瓣轮廓，不使用完整的交叉四边形。
      * 按方块状态缓存（仅在切换世界或更换资源时重建）。
      */
+    /** 四边形的顶点坐标指纹，用于剔除完全重合的面。 */
+    private static String quadKey(int[] vd) {
+        float[][] v = new float[4][3];
+        for (int k = 0; k < 4; k++) {
+            v[k][0] = Float.intBitsToFloat(vd[k * 7]);
+            v[k][1] = Float.intBitsToFloat(vd[k * 7 + 1]);
+            v[k][2] = Float.intBitsToFloat(vd[k * 7 + 2]);
+        }
+        java.util.Arrays.sort(v, new java.util.Comparator<float[]>() {
+            @Override
+            public int compare(float[] a, float[] b) {
+                int c = Float.compare(a[0], b[0]);
+                if (c != 0) return c;
+                c = Float.compare(a[1], b[1]);
+                return c != 0 ? c : Float.compare(a[2], b[2]);
+            }
+        });
+        StringBuilder sb = new StringBuilder(48);
+        for (int k = 0; k < 4; k++) {
+            sb.append(Math.round(v[k][0] * 1000f)).append(',')
+              .append(Math.round(v[k][1] * 1000f)).append(',')
+              .append(Math.round(v[k][2] * 1000f)).append(';');
+        }
+        return sb.toString();
+    }
+
     private static float[] plantTriangles(BlockRendererDispatcher brd, IBlockState state) {
         float[] cached = PLANT_CACHE.get(state);
         if (cached != null) return cached;
@@ -358,9 +384,14 @@ public final class SceneGeometry {
                     out = new float[quads.size() * 18];
                     int i = 0;
                     int[] order = {0, 1, 2, 0, 2, 3};
+                    // 材质包的草侧面等模型会在同一平面给出两张重合的 quad。重合面在 BVH 里
+                    // 让射线偏移后仍可能命中另一层，造成自遮挡暗带，这里按顶点集合去重。
+                    java.util.HashSet<String> seen = new java.util.HashSet<String>();
                     for (BakedQuad quad : quads) {
                         int[] vd = quad.getVertexData();
                         if (vd == null || vd.length < 28) continue;
+                        String key = quadKey(vd);
+                        if (key != null && !seen.add(key)) continue;
                         for (int o : order) {
                             out[i++] = Float.intBitsToFloat(vd[o * 7]);
                             out[i++] = Float.intBitsToFloat(vd[o * 7 + 1]);
