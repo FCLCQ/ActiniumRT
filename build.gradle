@@ -10,7 +10,8 @@ base { archivesName = 'actrt' }
 unimined.minecraft {
     version '1.12.2'
     mappings { mcp 'stable', '39-1.12' }
-    outlands { loader '2026.12.05' }
+    // 版本由 gradle.properties 提供，避免两处写死不同步。
+    outlands { loader property('outlands_loader_version') }
     defaultRemapJar = true
 }
 
