@@ -64,7 +64,6 @@ public final class SceneGeometry {
     private static int dynSize = 0;
     private static float[] shadowStaging = new float[1 << 11];
     private static int shadowSize = 0;
-    private static int debugStates = 0;
     private static volatile boolean hasStatic = false;
     private static int staticRevision = 1;
     private static int staticTick = 0;
@@ -381,8 +380,6 @@ public final class SceneGeometry {
 
     // ---- 手持物品：按原版第三人称手部姿态摆放的烘焙模型三角形 ----
 
-    private static int itemLogged = 0;
-
     private static float[] ident() {
         return new float[]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     }
@@ -505,9 +502,6 @@ public final class SceneGeometry {
     }
 
     private static final Map<IBakedModel, float[]> ITEM_TRIS = new WeakHashMap<IBakedModel, float[]>();
-    private static int lastItemQuads, lastItemCells;
-    private static boolean maskDumpDone;
-    private static boolean lastItemFlat;
 
     /** 单个手持物品模型的缓存模型空间（0..1）三角形。 */
     private static float[] itemTriangles(IBakedModel model, List<BakedQuad> quads) {
@@ -570,9 +564,6 @@ public final class SceneGeometry {
         }
         float[] arr = new float[out.size()];
         for (int i = 0; i < arr.length; i++) arr[i] = out.get(i);
-        lastItemFlat = flat;
-        lastItemQuads = quads.size();
-        lastItemCells = maskedCells;
         return arr;
     }
 
@@ -847,7 +838,6 @@ public final class SceneGeometry {
      * 无法可靠复现的情况（幼体、骑乘、模组渲染器/模型、预渲染缩放）
      * 退回碰撞箱。
      */
-    private static int entityLogged = 0;
     private static boolean entityShadowOnly = false;
 
     private static float entMinX, entMinY, entMinZ, entMaxX, entMaxY, entMaxZ;
@@ -861,9 +851,6 @@ public final class SceneGeometry {
         if (z > entMaxZ) entMaxZ = z;
     }
 
-    private static String fmt(float v) {
-        return String.format(java.util.Locale.US, "%.2f", v);
-    }
 
     private static final Map<Class<?>, Boolean> PRERENDER_OVERRIDES = new HashMap<Class<?>, Boolean>();
 
@@ -1093,7 +1080,6 @@ public final class SceneGeometry {
 
     /** 使缓存的静态几何失效（切换世界）。 */
     public static void resetCache() {
-        debugStates = 0;
         hasStatic = false;
         staticDirty = true;
         PLANT_CACHE.clear();

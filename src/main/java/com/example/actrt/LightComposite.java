@@ -90,6 +90,9 @@ public final class LightComposite {
         GL20.glAttachShader(prog, v);
         GL20.glAttachShader(prog, f);
         GL20.glLinkProgram(prog);
+        if (GL20.glGetProgrami(prog, GL20.GL_LINK_STATUS) == 0) {
+            throw new IllegalStateException("链接失败: " + GL20.glGetProgramInfoLog(prog));
+        }
         GL20.glDeleteShader(v);
         GL20.glDeleteShader(f);
         uTex = GL20.glGetUniformLocation(prog, "t");
@@ -219,9 +222,10 @@ public final class LightComposite {
             GL13.glActiveTexture(GL13.GL_TEXTURE0);
             GL11.glEnable(GL11.GL_BLEND);
             GL11.glBlendFunc(GL11.GL_ONE, GL11.GL_ONE);
+            int prevVao = GL11.glGetInteger(GL30.GL_VERTEX_ARRAY_BINDING);
             GL30.glBindVertexArray(vao);
             GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 6);
-            GL30.glBindVertexArray(0);
+            GL30.glBindVertexArray(prevVao);
 
             GL14.glBlendFuncSeparate(prevSrcRgb, prevDstRgb, prevSrcA, prevDstA);
             GL20.glBlendEquationSeparate(prevEqRgb, prevEqA);

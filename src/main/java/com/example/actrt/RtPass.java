@@ -51,6 +51,7 @@ public final class RtPass {
 
     private static long perfBuildNs, perfNativeNs;
     private static int lastSlowLogFrame;
+    private static boolean lastAnyLight;
     /** 最近一帧的场景构建与原生调用耗时（纳秒），不受 debugStats 影响。 */
     public static long lastBuildNs, lastNativeNs;
     /** rtSetLightGrid 的最近返回码与累计上传次数；-1 表示尚未调用。 */
@@ -107,11 +108,9 @@ public final class RtPass {
             boolean sameCam = camSig == lastCamSig;
             lastCamSig = camSig;
             rtFrame++;
-            // 即使没有太阳/AO，动态点光源也需要追踪；否则夜里关掉 AO 后，
-            // 上一帧的光照贴图会冻结在屏幕上。
-            SceneLights.build(mc.player, mc.getRenderPartialTicks());
-            boolean anyLight = RtConfig.dynamicLights && RtConfig.lightStrength > 0
-                    && SceneLights.count > 0;
+            // 光源在几何构建之后才枚举：掉落物是在几何那一步被发现的，先枚举会用到上一帧的列表。
+            // 这里用上一帧的结果判断是否可以整体跳过，最多晚一帧，代价可忽略。
+            boolean anyLight = lastAnyLight;
             if (cam[23] <= 0.001f && RtConfig.aoStrength <= 0 && !anyLight) {
                 // 无太阳、无 AO、无光源：没有可追踪的内容，合成保持中性
                 if (lastShadow != neutral || lastShadowW != hw || lastShadowH != hh) {
@@ -146,6 +145,9 @@ public final class RtPass {
                             + " radius=" + RtConfig.shadowRadius);
                 }
                 if (SceneGeometry.vertexCount <= 0) return;
+                SceneLights.build(mc.player, mc.getRenderPartialTicks());
+                lastAnyLight = RtConfig.dynamicLights && RtConfig.lightStrength > 0
+                        && SceneLights.count > 0;
                 // 光照网格只在静态几何重建后变化，单独上传一次。
                 if (SceneGeometry.takeLightGridDirty()) {
                     FloatBuffer grid = SceneGeometry.lightGrid();

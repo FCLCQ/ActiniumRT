@@ -65,6 +65,9 @@ final class ShadowComposite {
         GL20.glAttachShader(prog, v);
         GL20.glAttachShader(prog, f);
         GL20.glLinkProgram(prog);
+        if (GL20.glGetProgrami(prog, GL20.GL_LINK_STATUS) == 0) {
+            throw new IllegalStateException("链接失败: " + GL20.glGetProgramInfoLog(prog));
+        }
         GL20.glDeleteShader(v);
         GL20.glDeleteShader(f);
         uTex = GL20.glGetUniformLocation(prog, "t");
@@ -142,10 +145,11 @@ final class ShadowComposite {
         // 乘性混合：dst = dst * src
         GL11.glEnable(GL11.GL_BLEND);
         GL11.glBlendFunc(GL11.GL_DST_COLOR, GL11.GL_ZERO);
+        int prevVao = GL11.glGetInteger(GL30.GL_VERTEX_ARRAY_BINDING);
         GL30.glBindVertexArray(vao);
         GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 6);
         drawCount++;
-        GL30.glBindVertexArray(0);
+        GL30.glBindVertexArray(prevVao);
         GL14.glBlendFuncSeparate(prevSrcRgb, prevDstRgb, prevSrcA, prevDstA);
         GL20.glBlendEquationSeparate(prevEqRgb, prevEqA);
         GL11.glDisable(GL11.GL_BLEND);
