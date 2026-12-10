@@ -18,13 +18,31 @@ public final class RtNative {
 
     private RtNative() {}
 
+    /**
+     * 是否运行在 Android 上。不能只看 os.name：Android 的 os.name 是 "Linux"，
+     * 启动器通常只额外设置 os.version（例如 FCL 传 -Dos.version=Android-16），
+     * 所以这里用多个特征判断，任一命中即认为是 Android。
+     */
+    public static boolean isAndroid() {
+        String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
+        if (os.contains("android")) return true;
+        String ver = System.getProperty("os.version", "").toLowerCase(java.util.Locale.ROOT);
+        if (ver.contains("android")) return true;
+        String vendor = System.getProperty("java.vendor", "").toLowerCase(java.util.Locale.ROOT);
+        if (vendor.contains("android")) return true;
+        // 不用 /system/build.prop 或 android.os.Build 判据：在 Android 上跑的 proot
+        // 桌面环境里这两者同样存在，会把桌面误判成 Android。上面三个属性足够区分。
+        String vm = System.getProperty("java.vm.name", "").toLowerCase(java.util.Locale.ROOT);
+        return vm.contains("dalvik");
+    }
+
     /** 当前系统与架构对应的资源目录；不支持时返回 null。 */
     public static String platformTag() {
-        String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
         String arch = System.getProperty("os.arch", "").toLowerCase(java.util.Locale.ROOT);
         boolean arm64 = arch.contains("aarch64") || arch.contains("arm64");
         boolean x64 = arch.contains("x86_64") || arch.contains("amd64");
-        if (os.contains("android")) return arm64 ? "arm64-v8a" : null;
+        if (isAndroid()) return arm64 ? "arm64-v8a" : null;
+        String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
         if (os.contains("linux")) return x64 ? "linux-x86_64" : (arm64 ? "linux-aarch64" : null);
         if (os.contains("windows")) return x64 ? "windows-x86_64" : null;
         return null;

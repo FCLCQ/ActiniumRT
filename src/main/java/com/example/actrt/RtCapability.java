@@ -197,8 +197,7 @@ public final class RtCapability {
     }
 
     private static boolean vulkanLoaderPresent() {
-        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
-        if (!os.contains("android")) {
+        if (!RtNative.isAndroid()) {
             // 桌面平台把加载器放在库搜索路径里，路径不固定；交给原生 dlopen 报真实错误。
             return true;
         }
