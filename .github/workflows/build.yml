@@ -52,19 +52,11 @@ jobs:
   mod-build:
     name: 构建模组 jar
     runs-on: ubuntu-latest
-    needs: [native-check, native-build]
-    # PR 保持原有轻量路径（native-build 跳过）；push / 手动触发必须等本次原生库
-    # 构建完成，否则 jar 会打包源码提交之前的旧 .so。
-    if: always() && needs.native-check.result == 'success' && (github.event_name == 'pull_request' || needs.native-build.result == 'success')
+    # native-build 会把新库回写到仓库，因此这里直接用提交里的库构建 jar：
+    # 本次运行的原生库在下一个提交里生效，避免两个 job 抢同一份工作区。
+    needs: native-check
     steps:
       - uses: actions/checkout@v4
-      - name: 使用本次流水线构建的原生库
-        if: github.event_name != 'pull_request'
-        uses: actions/download-artifact@v4
-        with:
-          name: actrt-native
-          # upload-artifact 的公共根目录是 src/main/resources/assets。
-          path: src/main/resources/assets
       - name: JDK 8（MC 1.12.2 的编译工具链）
         id: jdk8
         uses: actions/setup-java@v4
@@ -127,7 +119,7 @@ jobs:
           retention-days: 14
 
   native-build:
-    name: 构建原生库（需要 NDK）
+    name: 构建原生库（三个目标）
     runs-on: ubuntu-latest
     if: github.event_name != 'pull_request'
     permissions:
@@ -136,35 +128,43 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android
-      - name: 定位 NDK 链接器
+          targets: aarch64-linux-android,x86_64-unknown-linux-gnu,x86_64-pc-windows-gnu
+      - name: 工具链
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq glslang-tools mingw-w64
+      - name: NDK 链接器（Android arm64）
         run: |
           set -euo pipefail
           ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-${ANDROID_NDK:-}}}"
-          if [ -z "$ndk" ]; then
-            echo "runner 上没有找到 NDK（ANDROID_NDK_LATEST_HOME 为空）"; exit 1
-          fi
-          echo "NDK=$ndk"
+          if [ -z "$ndk" ]; then echo "runner 上没有 NDK"; exit 1; fi
           cc="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
-          if [ ! -x "$cc" ]; then
-            echo "找不到 NDK 链接器: $cc"; ls "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin" | head; exit 1
-          fi
+          test -x "$cc" || { echo "找不到 $cc"; exit 1; }
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$cc" >> "$GITHUB_ENV"
-      - name: 构建两个 .so
+      - name: 构建三个目标
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq glslang-tools
-          ./scripts/build-native.sh
-      - name: 校验新产物
+          set -euo pipefail
+          ./scripts/build-native.sh aarch64-linux-android arm64-v8a
+          ./scripts/build-native.sh x86_64-unknown-linux-gnu linux-x86_64
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
+            ./scripts/build-native.sh x86_64-pc-windows-gnu windows-x86_64
+      - name: 校验产物
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          for p in ('src/main/resources/assets/actrt/native/arm64-v8a/libactrt.so',
-                    'src/main/resources/assets/actfx/native/arm64-v8a/libactfx.so'):
-              data = open(p, 'rb').read(20)
-              assert data[:4] == b'\x7fELF' and data[4] == 2, p + ' 不是 64 位 ELF'
-              assert int.from_bytes(data[18:20], 'little') == 183, p + ' 不是 aarch64'
-          print('ok')
+          import pathlib, struct
+          def elf_ok(p, want_machine):
+              d = open(p, 'rb').read(20)
+              assert d[:4] == b'\x7fELF' and d[4] == 2, p + ' 不是 64 位 ELF'
+              assert int.from_bytes(d[18:20], 'little') == want_machine, p + ' 架构不符'
+          def pe_ok(p):
+              d = open(p, 'rb').read(0x40)
+              assert d[:2] == b'MZ', p + ' 不是 PE 文件'
+          base = pathlib.Path('src/main/resources/assets')
+          elf_ok(base/'actrt/native/arm64-v8a/libactrt.so', 183)
+          elf_ok(base/'actrt/native/linux-x86_64/libactrt.so', 62)
+          pe_ok(base/'actrt/native/windows-x86_64/actrt.dll')
+          print('ok: 3 个平台的产物都在')
           PY
           python3 scripts/check-jni.py
       - name: 回写原生库（仅当与提交版本不同）
@@ -177,14 +177,5 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add src/main/resources/assets native/rt/shaders native/fx/shaders
-          git commit -m "chore(native): 更新 CI 构建的 libactrt.so 与 libactfx.so"
+          git commit -m "chore(native): 更新 CI 构建的原生库（android arm64 / linux x64 / windows x64）"
           git push
-      - name: 上传原生库
-        uses: actions/upload-artifact@v4
-        with:
-          name: actrt-native
-          path: |
-            src/main/resources/assets/actrt/native/arm64-v8a/libactrt.so
-            src/main/resources/assets/actfx/native/arm64-v8a/libactfx.so
-          if-no-files-found: error
-          retention-days: 30

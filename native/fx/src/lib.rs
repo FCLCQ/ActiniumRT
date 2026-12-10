@@ -11,10 +11,7 @@ type Gipa = unsafe extern "system" fn(vk::Instance, *const c_char) -> Option<uns
 type GetBufAddr = unsafe extern "system" fn(*mut c_void, *mut c_void) -> *mut c_void;
 const JNI_GET_DIRECT_BUFFER_ADDRESS: usize = 230;
 
-extern "C" {
-    fn dlopen(f: *const c_char, flag: i32) -> *mut c_void;
-    fn dlsym(h: *mut c_void, s: *const c_char) -> *mut c_void;
-}
+mod platform;
 
 fn log(msg: &str) {
     eprintln!("[actfx] {}", msg);
@@ -65,12 +62,10 @@ struct Gpu {
 }
 
 unsafe fn system_entry() -> Result<ash::Entry, String> {
-    let name = CString::new("libvulkan.so").unwrap();
-    let h = dlopen(name.as_ptr(), 2);
-    if h.is_null() { return Err("dlopen libvulkan.so failed".into()); }
-    let sym = CString::new("vkGetInstanceProcAddr").unwrap();
-    let f = dlsym(h, sym.as_ptr());
-    if f.is_null() { return Err("dlsym failed".into()); }
+    let h = platform::open_vulkan()
+        .ok_or_else(|| format!("无法加载 {}", platform::VULKAN_LIB))?;
+    let f = platform::symbol(h, "vkGetInstanceProcAddr")
+        .ok_or("找不到 vkGetInstanceProcAddr")?;
     let gipa: Gipa = std::mem::transmute(f);
     Ok(ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr: gipa }))
 }

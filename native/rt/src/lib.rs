@@ -3,6 +3,7 @@
 
 use ash::vk;
 
+mod platform;
 mod rt;
 
 struct RtHolder(Option<rt::Rt>);
@@ -17,9 +18,9 @@ use std::ffi::{c_char, c_void, CStr, CString};
 
 type PfnGetInstanceProcAddr = unsafe extern "system" fn(vk::Instance, *const c_char) -> Option<unsafe extern "system" fn()>;
 
+// 日志：Android 走 logcat，其他平台走 stderr。
+#[cfg(target_os = "android")]
 extern "C" {
-    fn dlopen(filename: *const c_char, flag: i32) -> *mut c_void;
-    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn __android_log_write(prio: i32, tag: *const c_char, text: *const c_char) -> i32;
 }
 
@@ -54,7 +55,6 @@ unsafe fn direct_buffer_address(env: *mut c_void, obj: *mut c_void) -> *mut c_vo
 
 pub(crate) const ANDROID_LOG_INFO: i32 = 4;
 const ANDROID_LOG_ERROR: i32 = 6;
-const RTLD_NOW: i32 = 2;
 
 
 /// 日志文件路径：只有设置了环境变量 `ACTRT_LOG` 才写文件，否则只进 logcat。
@@ -76,29 +76,35 @@ fn write_file_log(msg: &str) {
 
 pub(crate) fn log(level: i32, msg: &str) {
     write_file_log(msg);
-    let tag = CString::new("ActiniumRT").unwrap();
-    if let Ok(text) = CString::new(msg) {
-        unsafe { __android_log_write(level, tag.as_ptr(), text.as_ptr()); }
-    } else {
+    #[cfg(target_os = "android")]
+    {
+        let tag = CString::new("ActiniumRT").unwrap();
         let safe: String = msg.chars().map(|c| if c == '\0' { ' ' } else { c }).collect();
         let text = CString::new(safe).unwrap();
         unsafe { __android_log_write(level, tag.as_ptr(), text.as_ptr()); }
     }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = level;
+        eprintln!("[ActiniumRT] {}", msg);
+    }
 }
 
 unsafe fn entry_from_system_loader() -> Option<ash::Entry> {
-    let name = CString::new("libvulkan.so").unwrap();
-    let h = dlopen(name.as_ptr(), RTLD_NOW);
-    if h.is_null() {
-        log(ANDROID_LOG_ERROR, "dlopen libvulkan.so failed");
-        return None;
-    }
-    let sym = CString::new("vkGetInstanceProcAddr").unwrap();
-    let f = dlsym(h, sym.as_ptr());
-    if f.is_null() {
-        log(ANDROID_LOG_ERROR, "dlsym vkGetInstanceProcAddr failed");
-        return None;
-    }
+    let h = match platform::open_vulkan() {
+        Some(h) => h,
+        None => {
+            log(ANDROID_LOG_ERROR, &format!("无法加载 {}", platform::VULKAN_LIB));
+            return None;
+        }
+    };
+    let f = match platform::symbol(h, "vkGetInstanceProcAddr") {
+        Some(f) => f,
+        None => {
+            log(ANDROID_LOG_ERROR, "找不到 vkGetInstanceProcAddr");
+            return None;
+        }
+    };
     let gipa: PfnGetInstanceProcAddr = std::mem::transmute(f);
     let gipa_ash: unsafe extern "system" fn(vk::Instance, *const c_char) -> Option<unsafe extern "system" fn()> = gipa;
     Some(ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr: gipa_ash }))

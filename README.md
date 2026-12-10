@@ -24,9 +24,10 @@ Outlands 加载器与 Actinium 渲染栈之上。仓库同时包含支撑它的 
 
 - Minecraft 1.12.2，仅客户端，装进 `mods/`
 - Outlands 加载器（运行需 JDK 25）与 [Actinium](https://github.com/Actinium-Dev/Actinium)
-- **仅 Android arm64**；系统 `libvulkan.so` 可加载。桌面（Windows/Linux）与 Apple（macOS/iOS）
-  不在支持范围：资源里只有 `arm64-v8a` 的原生库，且 MoltenVK 未暴露 `VK_KHR_ray_query`。
-  Android x86_64 设备与模拟器同样不在范围内，其 GPU 普遍无光追单元
+- 支持的系统与架构：**Android arm64、Linux x86_64、Windows x86_64**。三者都走 Vulkan，
+  jar 内按 `arm64-v8a` / `linux-x86_64` / `windows-x86_64` 分目录放置原生库，运行时按
+  `os.name` 与 `os.arch` 选择。Apple（macOS/iOS）与 Android x86 不在范围内：前者
+  MoltenVK 未暴露 `VK_KHR_ray_query`，后者的 GPU 普遍无光追单元
 - GPU 需支持四个 Vulkan 扩展：`VK_KHR_acceleration_structure`、`VK_KHR_ray_query`、
   `VK_KHR_buffer_device_address`、`VK_KHR_deferred_host_operations`，且对应特性
   （`accelerationStructure`、`rayQuery`、`bufferDeviceAddress`）为 true。
@@ -38,7 +39,9 @@ Outlands 加载器与 Actinium 渲染栈之上。仓库同时包含支撑它的 
 
 ```
 JAVA_HOME=<jdk25> JAVA8_HOME=<jdk8> ./scripts/build-mod.sh   # jar -> build/libs/actrt-<版本>.jar
-./scripts/build-native.sh                                    # shader -> SPIR-V -> 两个 .so -> 资源目录
+./scripts/build-native.sh                                   # 默认 android arm64
+./scripts/build-native.sh x86_64-unknown-linux-gnu linux-x86_64
+./scripts/build-native.sh x86_64-pc-windows-gnu windows-x86_64
 python3 scripts/check-jni.py                                 # 校验 Java native 声明与 .so 导出符号一致
 ```
 

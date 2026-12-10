@@ -84,9 +84,9 @@ public final class RtCapability {
 
         String arch = System.getProperty("os.arch", "?");
         String os = System.getProperty("os.name", "?");
-        if (!(arch.contains("aarch64") || arch.contains("arm64"))) {
+        if (RtNative.platformTag() == null) {
             add(Severity.BLOCKER, "arch",
-                    "CPU " + arch + " 不受支持，原生库只有 arm64 版本");
+                    "不支持的平台 " + os + " / " + arch + "，jar 内没有对应的原生库");
         }
         if (!vulkanLoaderPresent()) {
             add(Severity.BLOCKER, "vulkan",
@@ -197,6 +197,11 @@ public final class RtCapability {
     }
 
     private static boolean vulkanLoaderPresent() {
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        if (!os.contains("android")) {
+            // 桌面平台把加载器放在库搜索路径里，路径不固定；交给原生 dlopen 报真实错误。
+            return true;
+        }
         // Android 把 loader 放在 /system/lib[64]，厂商驱动注册在 /vendor/lib[64]/hw；
         // 两处任一存在即表示 dlopen("libvulkan.so") 可以解析成功。
         String[] paths = {
@@ -206,8 +211,6 @@ public final class RtCapability {
         for (String p : paths) {
             if (new File(p).exists()) return true;
         }
-        // 只支持 Android。桌面宿主即使能找到 Vulkan 加载器，原生库也不为它构建
-        // （资源里只有 arm64 的 .so），Apple 端 MoltenVK 也没有 ray_query。
         return false;
     }
 

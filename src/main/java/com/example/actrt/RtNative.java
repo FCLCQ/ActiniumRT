@@ -18,27 +18,45 @@ public final class RtNative {
 
     private RtNative() {}
 
+    /** 当前系统与架构对应的资源目录；不支持时返回 null。 */
+    public static String platformTag() {
+        String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
+        String arch = System.getProperty("os.arch", "").toLowerCase(java.util.Locale.ROOT);
+        boolean arm64 = arch.contains("aarch64") || arch.contains("arm64");
+        boolean x64 = arch.contains("x86_64") || arch.contains("amd64");
+        if (os.contains("android")) return arm64 ? "arm64-v8a" : null;
+        if (os.contains("linux")) return x64 ? "linux-x86_64" : (arm64 ? "linux-aarch64" : null);
+        if (os.contains("windows")) return x64 ? "windows-x86_64" : null;
+        return null;
+    }
+
     public static synchronized boolean ensureLoaded(File configDir) {
         if (loaded) return available;
         loaded = true;
         try {
-            File out = new File(configDir, "libactrt.so");
+            String tag = platformTag();
+            if (tag == null) {
+                loadError = "不支持的平台: " + System.getProperty("os.name") + " / "
+                        + System.getProperty("os.arch");
+                return false;
+            }
+            // 桌面平台的文件名由 System.mapLibraryName 决定（Windows 为 actrt.dll）。
+            String libName = System.mapLibraryName("actrt");
+            String resource = "/assets/actrt/native/" + tag + "/" + libName;
+            File out = new File(configDir, libName);
             // 每次都覆盖：jar 里的构建可能比上次解出的更新
-            if (true) {
-                InputStream in = RtNative.class.getResourceAsStream(
-                        "/assets/actrt/native/arm64-v8a/libactrt.so");
-                if (in == null) {
-                    loadError = "asset not found";
-                    return false;
-                }
-                if (!configDir.exists()) configDir.mkdirs();
-                try (OutputStream os = new FileOutputStream(out)) {
-                    byte[] buf = new byte[64 * 1024];
-                    int n;
-                    while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
-                } finally {
-                    in.close();
-                }
+            InputStream in = RtNative.class.getResourceAsStream(resource);
+            if (in == null) {
+                loadError = "jar 内没有 " + resource;
+                return false;
+            }
+            if (!configDir.exists()) configDir.mkdirs();
+            try (OutputStream os = new FileOutputStream(out)) {
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+            } finally {
+                in.close();
             }
             System.load(out.getAbsolutePath());
             available = true;
