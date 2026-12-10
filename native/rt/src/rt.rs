@@ -1,7 +1,7 @@
 //! ActiniumRT 模组使用的最小 Vulkan ray-query 阴影渲染器。
 
 use ash::vk;
-use std::ffi::{c_char, c_void, CStr, CString};
+use std::ffi::{c_char, CStr};
 
 pub struct Rt {
     /// 在整个实例生命周期内持有 Vulkan loader。

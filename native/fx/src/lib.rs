@@ -5,7 +5,7 @@
 //! 其余管线代码保持不变。
 
 use ash::vk;
-use std::ffi::{c_char, c_void, CStr, CString};
+use std::ffi::{c_char, c_void, CStr};
 
 type Gipa = unsafe extern "system" fn(vk::Instance, *const c_char) -> Option<unsafe extern "system" fn()>;
 type GetBufAddr = unsafe extern "system" fn(*mut c_void, *mut c_void) -> *mut c_void;
