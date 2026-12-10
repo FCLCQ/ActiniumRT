@@ -64,9 +64,13 @@ public final class RtPass {
     /** 每帧由 GUI 阶段（RenderGameOverlayEvent.Pre）调用一次。 */
     public static void renderShadowNow() {
         if (!RtConfig.enabled || !RtConfig.compositeDebug) return;
-        // 与 Actinium 的调试栈对接（DEBUG 产物才有），正式环境是空操作。
+        // 与 Actinium 的调试栈对接（DEBUG 产物才有），正式环境是空操作：
+        // JGDT 出时间轴，capture 出带过程值的日志。
+        RtCapture.Scope capture = RtCapture.openPass(rtFrame);
         try (RtJgdt.Scope ignored = RtJgdt.zone("actrt.pass")) {
             renderShadowNowInner();
+        } finally {
+            if (capture != null) capture.close();
         }
     }
 
@@ -265,6 +269,17 @@ public final class RtPass {
             } catch (Throwable ignored) {
                 // 旧版 .so 没有该符号
             }
+            long dispatchUs = 0, readbackUs = 0;
+            try {
+                long t = RtNative.rtTimings();
+                if (t != 0) {
+                    dispatchUs = (t >>> 32) & 0xFFFF_FFFFL;
+                    readbackUs = t & 0xFFFF_FFFFL;
+                }
+            } catch (Throwable ignored) {
+            }
+            RtCapture.emit(lastBuildNs / 1000L, lastNativeNs / 1000L, dispatchUs, readbackUs,
+                    SceneGeometry.vertexCount, SceneLights.count);
         }
     }
 

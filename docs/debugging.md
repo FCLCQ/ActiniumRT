@@ -48,7 +48,29 @@ RenderDoc.enableVulkanImplicitLayer() -> boolean
 - 依赖仓库：`https://repo.morphismmc.net/releases`，组 `net.morphismmc.jgdt`，
   模块 `profiler` / `renderdoc` / `tracy`（版本 `0.1.0`，tracy 为 `0.15.0-0.1.0`）。
 
-## 三、RenderDoc
+## 三、Actinium 现场采集（debug.capture）
+
+接口来自 Actinium 源码 `glsm/.../glsm/debug/capture`，已核对：
+
+```
+RenderCaptures.isActive()                     -> boolean
+RenderCaptures.accepts(CaptureEvidence)       -> boolean
+RenderCaptures.open(RenderSubject, String, long, boolean) -> CaptureScope
+RenderCaptures.event(CaptureEvidence, String, Map, CaptureStackSite)
+RenderSubject(Kind.PASS, Map)
+CaptureEvidence.{STATE, STATE_CHANGES, STACKS, RESOURCES, PIXELS}
+```
+
+`RtCapture` 用反射接入（这些类只在 DEBUG 产物里存在）：
+
+- 采集激活且监听 `STACKS` 时，为每个 RT pass 开一个 `CaptureScope`，主题为
+  `RenderSubject(Kind.PASS, {mod=actrt})`，阶段名 `actrt`；
+- 每个 pass 结束发一条 `actrt.pass` 事件，过程值为
+  `buildUs / nativeUs / dispatchUs / readbackUs / vertices / lights`。
+
+采集未激活时不构造任何对象，正式版每帧只多一次反射调用与一次 `isActive()`。
+
+## 四、RenderDoc
 
 启动参数加 `-Dactrt.renderdoc=true` 时，preInit 会在原生建 Vulkan 实例之前调用
 `RenderDoc.enableVulkanImplicitLayer()`，让系统加载器在 `vkCreateInstance` 时挂上 RenderDoc 的层。
@@ -56,7 +78,7 @@ RenderDoc.enableVulkanImplicitLayer() -> boolean
 
 Android 上的抓帧依赖应用可调试。FCL 是正式签名的 APK，通常挂不上层；这条路径的价值在桌面。
 
-## 四、rdc-cli（RenderDoc 抓帧转文本）
+## 五、rdc-cli（RenderDoc 抓帧转文本）
 
 `rdc-cli` 把 `.rdc` 文件变成可用 `grep` / `jq` 处理的行文本：
 
@@ -70,7 +92,7 @@ rdc diff before.rdc after.rdc --draws
 它支持 Android 的远程抓帧（`rdc setup-renderdoc --android`、`rdc android setup`），前提同样是
 RenderDoc 能在目标应用上加载层。拿到 `.rdc` 后，即使不能图形界面上看，也能靠文本比对两次改动。
 
-## 五、minecraft-dev-mcp
+## 六、minecraft-dev-mcp
 
 `@dhjcomical/minecraft-dev-mcp` 提供 22 个工具：反编译 MC / 模组 jar、索引与搜索源码、
 `analyze_mixin`、`validate_access_transformer`、`validate_access_widener`、映射查询。
@@ -78,7 +100,7 @@ RenderDoc 能在目标应用上加载层。拿到 `.rdc` 后，即使不能图�
 它与渲染排障无关，价值在兼容层：例如 2026.12.10-2 上 Actinium 的 `MixinTextureUtil`
 `@Overwrite` 目标消失这类问题，用 `analyze_mixin` 对 jar 跑一遍就能直接给出"目标成员不存在"。
 
-## 六、当前缺口
+## 七、当前缺口
 
 - 没有自动化抓帧：抓到 `.rdc` 需要桌面环境或可调试构建；
 - 没有像素级比对：改动前后的画面差异目前靠 `shadowStats` 的直方图间接比较；
