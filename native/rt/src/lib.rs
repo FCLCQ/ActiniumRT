@@ -118,8 +118,11 @@ unsafe fn probe_device() -> Result<String, String> {
     let app = vk::ApplicationInfo::default()
         .application_name(CStr::from_bytes_with_nul(b"actrt\0").unwrap())
         .api_version(api);
+    let inst_exts = [ash::khr::get_physical_device_properties2::NAME.as_ptr()];
     let instance = entry
-        .create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)
+        .create_instance(&vk::InstanceCreateInfo::default()
+            .application_info(&app)
+            .enabled_extension_names(&inst_exts), None)
         .map_err(|e| format!("create_instance: {:?}", e))?;
 
     let mut out = String::new();
@@ -155,7 +158,8 @@ unsafe fn probe_device() -> Result<String, String> {
         // 在 1.0/1.1 的 loader 上核心入口可能不存在。
         let props2 = ash::khr::get_physical_device_properties2::Instance::new(&entry, &instance);
         props2.get_physical_device_features2(phys, &mut f2);
-        out.push_str(&format!("features: as={} ray_query={}\n", asf.acceleration_structure == vk::TRUE, rq.ray_query == vk::TRUE));
+        out.push_str(&format!("features: as={} ray_query={}\n",
+            asf.acceleration_structure == vk::TRUE, rq.ray_query == vk::TRUE));
     }
     instance.destroy_instance(None);
     Ok(out)

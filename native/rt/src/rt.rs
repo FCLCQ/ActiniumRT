@@ -156,6 +156,23 @@ impl Rt {
             ash::khr::buffer_device_address::NAME.as_ptr(),
             ash::khr::deferred_host_operations::NAME.as_ptr(),
         ];
+        // 判据只有扩展与特性：先查三个特性是否为 true，缺哪个就明确报哪个。
+        let props2 = ash::khr::get_physical_device_properties2::Instance::new(&entry, &instance);
+        {
+            let mut q_bda = vk::PhysicalDeviceBufferDeviceAddressFeatures::default();
+            let mut q_as = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+            let mut q_rq = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+            let mut query = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut q_bda).push_next(&mut q_as).push_next(&mut q_rq);
+            props2.get_physical_device_features2(phys, &mut query);
+            let mut missing: Vec<&str> = Vec::new();
+            if q_bda.buffer_device_address != vk::TRUE { missing.push("bufferDeviceAddress"); }
+            if q_as.acceleration_structure != vk::TRUE { missing.push("accelerationStructure"); }
+            if q_rq.ray_query != vk::TRUE { missing.push("rayQuery"); }
+            if !missing.is_empty() {
+                return Err(format!("缺少特性: {}", missing.join(", ")));
+            }
+        }
         let mut bda = vk::PhysicalDeviceBufferDeviceAddressFeatures::default().buffer_device_address(true);
         let mut asf = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
         let mut rq = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
