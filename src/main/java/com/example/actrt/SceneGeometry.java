@@ -76,6 +76,7 @@ public final class SceneGeometry {
     private static int lightGridSize;
     private static boolean lightGridDirty;
     private static int gridSx, gridSy, gridSz;
+    private static long lastLightResampleMs;
 
     private SceneGeometry() {}
 
@@ -300,6 +301,25 @@ public final class SceneGeometry {
      * 使阴影贴合真实的叶片/花瓣轮廓，不使用完整的交叉四边形。
      * 按方块状态缓存（仅在切换世界或更换资源时重建）。
      */
+    /** 只重采样光照网格，不动几何。格数与当前半径一致时才有意义。 */
+    private static void resampleLights(World world, BlockPos base, int r, int ry) {
+        if (lightGrid == null || gridSx != 2 * r + 1 || gridSy != 2 * ry + 1) return;
+        for (int dx = -r; dx <= r; dx++) {
+            for (int dz = -r; dz <= r; dz++) {
+                for (int dy = -ry; dy <= ry; dy++) {
+                    BlockPos pos = base.add(dx, dy, dz);
+                    int gi = 8 + (dx + r) + (dz + r) * gridSx + (dy + ry) * gridSx * gridSz;
+                    int value = 0xFF;
+                    if (world.isBlockLoaded(pos)) {
+                        int combined = world.getLightFromNeighbors(pos);
+                        value = ((combined >> 4) & 0xF) | (((combined >> 20) & 0xF) << 4);
+                    }
+                    lightGrid.put(gi, Float.intBitsToFloat(value));
+                }
+            }
+        }
+    }
+
     /** 四边形的顶点坐标指纹，用于剔除完全重合的面。 */
     private static String quadKey(int[] vd) {
         float[][] v = new float[4][3];
@@ -390,8 +410,7 @@ public final class SceneGeometry {
                     for (BakedQuad quad : quads) {
                         int[] vd = quad.getVertexData();
                         if (vd == null || vd.length < 28) continue;
-                        String key = quadKey(vd);
-                        if (key != null && !seen.add(key)) continue;
+                        if (!seen.add(quadKey(vd))) continue;
                         for (int o : order) {
                             out[i++] = Float.intBitsToFloat(vd[o * 7]);
                             out[i++] = Float.intBitsToFloat(vd[o * 7 + 1]);
@@ -1097,7 +1116,7 @@ public final class SceneGeometry {
         double z0 = bz - e, z1 = bz + 1 + e;
         double cx0 = bx + 0.5, cy0 = by + 0.5, cz0 = bz + 0.5;
         int total = 0, xmin = 0, xmax = 0, ymin = 0, ymax = 0, zmin = 0, zmax = 0;
-        int foreign = 0;
+        int foreign = 0, unclassified = 0;
         for (int i = 0; i + 8 < stagingSize; i += 9) {
             float ax = staging[i], ay = staging[i + 1], az = staging[i + 2];
             float bx2 = staging[i + 3], by2 = staging[i + 4], bz2 = staging[i + 5];
@@ -1115,7 +1134,8 @@ public final class SceneGeometry {
             double gx = (ax + bx2 + cx) / 3.0 - cx0;
             double gy = (ay + by2 + cy) / 3.0 - cy0;
             double gz = (az + bz2 + cz) / 3.0 - cz0;
-            if (nx * gx + ny * gy + nz * gz <= 0) {
+            double dot = nx * gx + ny * gy + nz * gz;
+            if (dot < -1e-6) {
                 foreign++;   // 邻居贴在这一侧的面，法线朝方块内部
                 continue;
             }
@@ -1129,10 +1149,11 @@ public final class SceneGeometry {
             else if (Math.abs(az - bz) < e && Math.abs(bz2 - bz) < e && Math.abs(cz - bz) < e) zmin++;
             else if (Math.abs(az - (bz + 1)) < e && Math.abs(bz2 - (bz + 1)) < e
                     && Math.abs(cz - (bz + 1)) < e) zmax++;
+            else unclassified++;   // 半砖、台阶、植物等不在六个面上
         }
         return "total=" + total + " xmin=" + xmin + " xmax=" + xmax
                 + " ymin=" + ymin + " ymax=" + ymax + " zmin=" + zmin + " zmax=" + zmax
-                + " neighborFaces=" + foreign;
+                + " neighborFaces=" + foreign + " unclassified=" + unclassified;
     }
 
     /** 光照网格（含 8 个 float 头部）；从未构建过时返回 null。 */
@@ -1209,11 +1230,25 @@ public final class SceneGeometry {
             SceneLights.setPlayer(player.posX, player.posY, player.posZ);
             SceneLights.resetBlocks();
         }
+        long nowMs = System.currentTimeMillis();
+        if (!rebuild && nowMs - lastLightResampleMs >= 1000L) {
+            // 光照会随红石灯、其他玩家放置光源、水流等变化，但几何没变。单独重采样一遍，
+            // 否则门控数据会一直停在最后一次几何重建的时刻。
+            resampleLights(world, base, r, ry);
+            lastLightResampleMs = nowMs;
+            lightGridDirty = true;
+        }
         if (rebuild) for (int dx = -r; dx <= r; dx++) {
             for (int dz = -r; dz <= r; dz++) {
                 for (int dy = -ry; dy <= ry; dy++) {
                     BlockPos pos = base.add(dx, dy, dz);
-                    if (!world.isBlockLoaded(pos)) continue;
+                    if (!world.isBlockLoaded(pos)) {
+                        // 未加载的格子写 block=15/sky=15（亮），让门控保持 1，而不是当成全黑，
+                        // 否则捕获半径伸出已加载区块时边缘会出现阴影与 AO 突然消失的缝。
+                        int gi0 = 8 + (dx + r) + (dz + r) * gridSx + (dy + ry) * gridSx * gridSz;
+                        lightGrid.put(gi0, Float.intBitsToFloat(0xFF));
+                        continue;
+                    }
                     // 光照网格先于几何采样：空气格也要有值，主射线命中的面可能落在相邻空气格。
                     {
                         int combined = world.getLightFromNeighbors(pos);
@@ -1305,6 +1340,7 @@ public final class SceneGeometry {
             lightGrid.put(2, (float) base.getZ());
             lightGrid.put(6, 1f);                            // valid
             lightGridSize = gridSx * gridSy * gridSz;
+            lastLightResampleMs = nowMs;
             lightGridDirty = true;
         }
 

@@ -144,6 +144,7 @@ final class ShadowComposite {
         }
         // 乘性混合：dst = dst * src
         GL11.glEnable(GL11.GL_BLEND);
+        GL20.glBlendEquation(GL20.GL_FUNC_ADD);
         GL11.glBlendFunc(GL11.GL_DST_COLOR, GL11.GL_ZERO);
         int prevVao = GL11.glGetInteger(GL30.GL_VERTEX_ARRAY_BINDING);
         GL30.glBindVertexArray(vao);

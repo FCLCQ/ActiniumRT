@@ -95,6 +95,9 @@ pub struct Rt {
     pub light_grid_buffer: vk::Buffer,
     pub light_grid_mem: vk::DeviceMemory,
     pub light_grid_cap: usize,
+    /// binding 12 在没有网格时绑定的零缓冲：头部 valid=0，着色器据此不门控。
+    pub grid_sentinel: vk::Buffer,
+    pub grid_sentinel_mem: vk::DeviceMemory,
 }
 
 type PfnGipa = unsafe extern "system" fn(vk::Instance, *const c_char) -> Option<unsafe extern "system" fn()>;
@@ -203,6 +206,7 @@ impl Rt {
             light_read_buffer: vk::Buffer::null(), light_read_mem: vk::DeviceMemory::null(),
             light_grid_buffer: vk::Buffer::null(), light_grid_mem: vk::DeviceMemory::null(),
             light_grid_cap: 0,
+            grid_sentinel: vk::Buffer::null(), grid_sentinel_mem: vk::DeviceMemory::null(),
             cam_valid: false, render_frame: 0,
         })
     }
@@ -605,11 +609,14 @@ impl Rt {
         if data.len() <= 8 { return Err("light grid too small".into()); }
         let bytes = data.len() * 4;
         if self.light_grid_cap < bytes {
-            for (b, m) in [(self.light_grid_buffer, self.light_grid_mem)] {
-                if b != vk::Buffer::null() { self.device.destroy_buffer(b, None); }
-                if m != vk::DeviceMemory::null() { self.device.free_memory(m, None); }
-            }
+            // 先建新的，成功后再销毁旧的：否则创建失败时字段会指向已释放的句柄。
             let (b, m) = self.create_host_buffer(bytes as u64, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+            if self.light_grid_buffer != vk::Buffer::null() {
+                self.device.destroy_buffer(self.light_grid_buffer, None);
+            }
+            if self.light_grid_mem != vk::DeviceMemory::null() {
+                self.device.free_memory(self.light_grid_mem, None);
+            }
             self.light_grid_buffer = b;
             self.light_grid_mem = m;
             self.light_grid_cap = bytes;
@@ -652,6 +659,18 @@ impl Rt {
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST)?;
             self.history_buffer = hb; self.history_mem = hm; self.history_cap = n;
             self.cam_valid = false;
+            self.desc_dirty = true;
+        }
+        if self.grid_sentinel == vk::Buffer::null() {
+            // 8 个 float 全零：cells[6]=0 表示网格无效，着色器直接返回 (1,1)。
+            let (sb, sm) = self.create_host_buffer(32, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+            let zeros = [0u8; 32];
+            let ptr = self.device.map_memory(sm, 0, 32, vk::MemoryMapFlags::empty())
+                .map_err(|e| format!("map sentinel {:?}", e))?;
+            std::ptr::copy_nonoverlapping(zeros.as_ptr(), ptr as *mut u8, 32);
+            self.device.unmap_memory(sm);
+            self.grid_sentinel = sb;
+            self.grid_sentinel_mem = sm;
             self.desc_dirty = true;
         }
         if self.prev_vp == vk::Buffer::null() {
@@ -752,7 +771,7 @@ impl Rt {
             .buffer(if self.light_out_buffer != vk::Buffer::null() { self.light_out_buffer } else { self.out_buffer })
             .offset(0).range((w * h * 4) as u64)];
         let gbuf = [vk::DescriptorBufferInfo::default()
-            .buffer(if self.light_grid_buffer != vk::Buffer::null() { self.light_grid_buffer } else { self.depth_buffer })
+            .buffer(if self.light_grid_buffer != vk::Buffer::null() { self.light_grid_buffer } else { self.grid_sentinel })
             .offset(0).range(vk::WHOLE_SIZE)];
         let vpcbuf = [vk::DescriptorBufferInfo::default()
             .buffer(if self.vp_cur_buffer != vk::Buffer::null() { self.vp_cur_buffer } else { self.depth_buffer })

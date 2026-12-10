@@ -112,6 +112,24 @@ public final class RtPass {
             vpBuf.clear();
             vpBuf.put(SceneInput.lastVP);
             vpBuf.flip();
+            // 光源枚举只读缓存与手持物品，开销小；放在跳过判定之前，既能尽早退出，
+            // 又不会像之前那样把光源检测本身也挡在 return 之后。
+            SceneLights.build(mc.player, mc.getRenderPartialTicks());
+            lastAnyLight = RtConfig.dynamicLights && RtConfig.lightStrength > 0
+                    && SceneLights.count > 0;
+            if (cam[23] <= 0.001f && RtConfig.aoStrength <= 0 && !lastAnyLight) {
+                if (lastShadow != neutral || lastShadowW != hw || lastShadowH != hh) {
+                    if (neutral == null || neutral.length != n * 4) neutral = new byte[n * 4];
+                    Arrays.fill(neutral, (byte) 255);
+                    lastShadow = neutral;
+                    lastShadowW = hw;
+                    lastShadowH = hh;
+                }
+                queueEmptyLight(hw, hh);
+                return;
+            }
+            // 相机静止时每隔一帧追踪一次，其余帧复用上一张贴图
+            if (sameCam && (rtFrame & 1) == 1) return;
             int rc;
             {
                 long t0 = System.nanoTime();
@@ -128,25 +146,6 @@ public final class RtPass {
                             + " radius=" + RtConfig.shadowRadius);
                 }
                 if (SceneGeometry.vertexCount <= 0) return;
-                // 光源在几何之后构建：掉落物是在几何那一步被发现的。
-                SceneLights.build(mc.player, mc.getRenderPartialTicks());
-                lastAnyLight = RtConfig.dynamicLights && RtConfig.lightStrength > 0
-                        && SceneLights.count > 0;
-                // 跳过判定必须放在光源构建之后：否则在无太阳、无 AO 且一开始手里没有光源时，
-                // 这里永远不会执行，光源也就永远检测不到，形成"再也打不开"的死锁。
-                if (cam[23] <= 0.001f && RtConfig.aoStrength <= 0 && !lastAnyLight) {
-                    if (lastShadow != neutral || lastShadowW != hw || lastShadowH != hh) {
-                        if (neutral == null || neutral.length != n * 4) neutral = new byte[n * 4];
-                        Arrays.fill(neutral, (byte) 255);
-                        lastShadow = neutral;
-                        lastShadowW = hw;
-                        lastShadowH = hh;
-                    }
-                    queueEmptyLight(hw, hh);
-                    return;
-                }
-                // 相机静止时每隔一帧追踪一次，其余帧复用上一张贴图
-                if (sameCam && (rtFrame & 1) == 1) return;
                 // 光照网格只在静态几何重建后变化，单独上传一次。
                 if (SceneGeometry.takeLightGridDirty()) {
                     FloatBuffer grid = SceneGeometry.lightGrid();
@@ -155,6 +154,7 @@ public final class RtPass {
                             lastGridUploadRc = RtNative.rtSetLightGrid(
                                     grid, SceneGeometry.lightGridCellCount() + 8);
                             gridUploads++;
+                            if (lastGridUploadRc != 0) SceneGeometry.markLightGridDirty();
                         } catch (Throwable t) {
                             // 旧版 .so 没有该符号：保持原有行为，下次构建再试。
                             SceneGeometry.markLightGridDirty();
