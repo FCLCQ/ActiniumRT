@@ -74,6 +74,15 @@ public final class NativeBridge {
     /** 把缓冲绑到通道槽位：0 对应 binding 0，1 对应 binding 3；id 传 0 恢复默认。 */
     public static native int bindBuffer(int slot, int id);
 
+    /** 创建输入纹理；format 0 = RGBA8，1 = RGBA16F。 */
+    public static native int createTexture(int id, int width, int height, int format);
+
+    /** 上传纹理内容（RGBA8 每像素 4 字节，RGBA16F 每像素 8 字节）。 */
+    public static native int uploadTexture(int id, ByteBuffer data, int size);
+
+    /** 把纹理接到通道的 binding 1；id 传 0 恢复场景色。 */
+    public static native int bindTexture(int id);
+
     /** dispatch 微秒（从 lastTimings 解包）。 */
     public static long dispatchMicros(long t) { return (t >>> 32) & 0xFFFF_FFFFL; }
 

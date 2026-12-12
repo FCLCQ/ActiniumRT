@@ -73,6 +73,10 @@ struct Gpu {
     destroyed: u32,
     /// 设备摘要：init 时生成一次，供 deviceJson() 返回。
     device_info: String,
+    /// 输入纹理：id -> (image, view, memory, w, h)。给通道传入任意图像。
+    textures: std::collections::HashMap<u32, (vk::Image, vk::ImageView, vk::DeviceMemory, u32, u32)>,
+    /// 当前绑到 binding 1 的纹理 id（0 表示场景色）。
+    bound_tex: u32,
     /// 通用存储缓冲：id -> (buffer, memory, size)。给通道传入任意数据。
     resources: std::collections::HashMap<u32, (vk::Buffer, vk::DeviceMemory, u64)>,
     /// 当前绑到 binding 0 与 binding 3 的资源 id（0 表示用默认缓冲）。
@@ -215,6 +219,7 @@ impl Gpu {
                  cb: vk::CommandBuffer::null(), fence: [vk::Fence::null(); 2],
                  read_buf_b: vk::Buffer::null(), read_mem_b: vk::DeviceMemory::null(),
                  flip: 0, pending: [false; 2], last_n: 0, created: 0, destroyed: 0,
+                 textures: std::collections::HashMap::new(), bound_tex: 0,
                  resources: std::collections::HashMap::new(), bound0: 0, bound3: 0,
                  device_info: info, last_dispatch_us: 0, last_readback_us: 0,
                  cache };
@@ -289,6 +294,22 @@ impl Gpu {
         }
         self.pending[prev] = false;
         true
+    }
+
+    /// 一次性提交并等待：仅用于上传等罕见操作，不在每帧路径上。
+    unsafe fn submit_now<F: FnOnce(vk::CommandBuffer)>(&self, f: F) -> Result<(), String> {
+        let cb = self.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default()
+            .command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))
+            .map_err(|e| format!("cb: {:?}", e))?[0];
+        self.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| format!("begin: {:?}", e))?;
+        f(cb);
+        self.device.end_command_buffer(cb).map_err(|e| format!("end: {:?}", e))?;
+        self.device.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&[cb])], vk::Fence::null())
+            .map_err(|e| format!("submit: {:?}", e))?;
+        self.device.device_wait_idle().map_err(|e| format!("wait: {:?}", e))?;
+        self.device.free_command_buffers(self.pool, &[cb]);
+        Ok(())
     }
 
     /// 取得复用的主命令缓冲并开始记录。
@@ -494,8 +515,11 @@ impl Gpu {
         }
         self.device.update_descriptor_sets(&writes, &[]);
         let info = [vk::DescriptorBufferInfo::default().buffer(self.out_buf).range((n * 16) as u64)];
+        let tex_view = if self.bound_tex != 0 {
+            self.textures.get(&self.bound_tex).map(|t| t.1).unwrap_or(self.scene_view)
+        } else { self.scene_view };
         let image_info = [vk::DescriptorImageInfo::default().image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            .image_view(self.scene_view).sampler(self.scene_sampler)];
+            .image_view(tex_view).sampler(self.scene_sampler)];
         let depth_buffer = if depth_valid { self.depth_buf } else { self.dummy_depth };
         let depth_range = if depth_valid { (depth_len * 4) as u64 } else { 4 };
         let depth_info = [vk::DescriptorBufferInfo::default().buffer(depth_buffer).range(depth_range)];
@@ -567,6 +591,11 @@ impl Drop for Gpu {
         unsafe {
             let dev = &self.device;
             // 运行时注册的 pass（热重载）可能不在内置列表里
+            for (_, (img, view, mem, _, _)) in self.textures.drain() {
+                if view != vk::ImageView::null() { dev.destroy_image_view(view, None); self.destroyed += 1; }
+                if img != vk::Image::null() { dev.destroy_image(img, None); self.destroyed += 1; }
+                if mem != vk::DeviceMemory::null() { dev.free_memory(mem, None); self.destroyed += 1; }
+            }
             for (_, (b, m, _)) in self.resources.drain() {
                 if b != vk::Buffer::null() { dev.destroy_buffer(b, None); self.destroyed += 1; }
                 if m != vk::DeviceMemory::null() { dev.free_memory(m, None); self.destroyed += 1; }
@@ -843,6 +872,150 @@ pub extern "system" fn Java_fw_NativeBridge_bindBuffer(
                 1 => gpu.bound3 = id.max(0) as u32,
                 _ => return 2,
             }
+            0
+        }
+        None => 5,
+    }
+}
+
+/// 创建输入纹理。format: 0 = RGBA8，1 = RGBA16F。返回 0 表示成功。
+#[no_mangle]
+pub extern "system" fn Java_fw_NativeBridge_createTexture(
+    _env: *mut c_void, _this: *mut c_void, id: i32, w: i32, h: i32, format: i32,
+) -> i32 {
+    if id <= 0 || w <= 0 || h <= 0 { return 2; }
+    let vkfmt = match format {
+        1 => vk::Format::R16G16B16A16_SFLOAT,
+        _ => vk::Format::R8G8B8A8_UNORM,
+    };
+    let mut g = GPU.lock().unwrap();
+    match g.0.as_mut() {
+        Some(gpu) => unsafe {
+            let ci = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(vkfmt)
+                .extent(vk::Extent3D { width: w as u32, height: h as u32, depth: 1 })
+                .mip_levels(1).array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED);
+            match gpu.device.create_image(&ci, None) {
+                Ok(img) => {
+                    let req = gpu.device.get_image_memory_requirements(img);
+                    let mt = mem_type(&gpu.instance, gpu.phys, req.memory_type_bits,
+                        vk::MemoryPropertyFlags::DEVICE_LOCAL);
+                    match gpu.device.allocate_memory(&vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size).memory_type_index(mt), None) {
+                        Ok(mem) => {
+                            if gpu.device.bind_image_memory(img, mem, 0).is_err() {
+                                gpu.device.destroy_image(img, None);
+                                gpu.device.free_memory(mem, None);
+                                return 3;
+                            }
+                            let view = gpu.device.create_image_view(&vk::ImageViewCreateInfo::default()
+                                .image(img).view_type(vk::ImageViewType::TYPE_2D).format(vkfmt)
+                                .subresource_range(vk::ImageSubresourceRange {
+                                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                                    base_mip_level: 0, level_count: 1,
+                                    base_array_layer: 0, layer_count: 1 }), None);
+                            match view {
+                                Ok(view) => {
+                                    if let Some((oi, ov, om, _, _)) = gpu.textures.remove(&(id as u32)) {
+                                        gpu.device.destroy_image_view(ov, None);
+                                        gpu.device.destroy_image(oi, None);
+                                        gpu.device.free_memory(om, None);
+                                        gpu.destroyed += 3;
+                                    }
+                                    gpu.textures.insert(id as u32, (img, view, mem, w as u32, h as u32));
+                                    gpu.created += 3;
+                                    0
+                                }
+                                Err(_) => {
+                                    gpu.device.destroy_image(img, None);
+                                    gpu.device.free_memory(mem, None);
+                                    3
+                                }
+                            }
+                        }
+                        Err(_) => { gpu.device.destroy_image(img, None); 3 }
+                    }
+                }
+                Err(e) => { log(&format!("createTexture({}) failed: {:?}", id, e)); 3 }
+            }
+        },
+        None => 5,
+    }
+}
+
+/// 把字节上传进纹理（RGBA8 或 RGBA16F，按创建时的格式解释）。返回 0 表示成功。
+#[no_mangle]
+pub extern "system" fn Java_fw_NativeBridge_uploadTexture(
+    env: *mut c_void, _this: *mut c_void, id: i32, data_obj: *mut c_void, size: i32,
+) -> i32 {
+    if id <= 0 || size <= 0 || data_obj.is_null() { return 2; }
+    let ptr = unsafe { direct_addr(env, data_obj) };
+    if ptr.is_null() { return 3; }
+    let mut g = GPU.lock().unwrap();
+    match g.0.as_mut() {
+        Some(gpu) => unsafe {
+            let (img, _view, _mem, w, h) = match gpu.textures.get(&(id as u32)) {
+                Some(t) => (t.0, t.1, t.2, t.3, t.4),
+                None => return 6,
+            };
+            let bytes = (w as u64) * (h as u64) * 4;     // RGBA8 与 RGBA16F 都是 8 字节/像素中的前 4 字节
+            let n = (size as u64).min(bytes.max((w as u64) * (h as u64) * 8));
+            let (st, stm) = match gpu.buffer(n, vk::BufferUsageFlags::TRANSFER_SRC,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT) {
+                Ok(v) => v,
+                Err(_) => return 4,
+            };
+            if let Ok(dst) = gpu.device.map_memory(stm, 0, n, vk::MemoryMapFlags::empty()) {
+                std::ptr::copy_nonoverlapping(ptr as *const u8, dst as *mut u8, n as usize);
+                gpu.device.unmap_memory(stm);
+            }
+            let rng = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+            let rc = gpu.submit_now(|cb| {
+                let to_dst = vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::UNDEFINED).new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .image(img).subresource_range(rng)
+                    .src_access_mask(vk::AccessFlags::empty()).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+                gpu.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[to_dst]);
+                let region = vk::BufferImageCopy::default()
+                    .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0, base_array_layer: 0, layer_count: 1 })
+                    .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
+                gpu.device.cmd_copy_buffer_to_image(cb, st, img,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
+                let to_read = vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .image(img).subresource_range(rng)
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ);
+                gpu.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[], &[], &[to_read]);
+            });
+            gpu.device.destroy_buffer(st, None);
+            gpu.device.free_memory(stm, None);
+            match rc { Ok(()) => 0, Err(_) => 4 }
+        },
+        None => 5,
+    }
+}
+
+/// 把纹理绑到 binding 1；id 传 0 恢复场景色。返回 0 表示成功。
+#[no_mangle]
+pub extern "system" fn Java_fw_NativeBridge_bindTexture(
+    _env: *mut c_void, _this: *mut c_void, id: i32,
+) -> i32 {
+    let mut g = GPU.lock().unwrap();
+    match g.0.as_mut() {
+        Some(gpu) => {
+            if id != 0 && !gpu.textures.contains_key(&(id as u32)) { return 6; }
+            gpu.bound_tex = id.max(0) as u32;
             0
         }
         None => 5,
