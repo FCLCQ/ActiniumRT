@@ -221,6 +221,36 @@ impl Gpu {
         }
     }
 
+    /// 帧首：把上一帧的 fence 收掉，并把其结果转成可读的字节。
+    /// 返回 false 表示这一帧没有已完成的结果（首帧或仍在使用中）。
+    unsafe fn collect_previous(&mut self, out: &mut [u8], n: usize) -> bool {
+        let slot = self.flip;       // 本帧将使用这一槽，上一帧用的是另一槽
+        let prev = 1 - slot;
+        if !self.pending[prev] || self.last_n != n { return false; }
+        if self.fence[prev] == vk::Fence::null() { return false; }
+        match self.device.get_fence_status(self.fence[prev]) {
+            Ok(true) => {}
+            _ => return false,        // 尚未完成：本帧不取结果，避免阻塞
+        }
+        self.device.reset_fences(&[self.fence[prev]]).ok();
+        let src = if prev == 0 { self.read_buf } else { self.read_buf_b };
+        let src_mem = if prev == 0 { self.read_mem } else { self.read_mem_b };
+        if src == vk::Buffer::null() { return false; }
+        let bytes = (n * 16) as u64;
+        if let Ok(ptr) = self.device.map_memory(src_mem, 0, bytes, vk::MemoryMapFlags::empty()) {
+            let floats = std::slice::from_raw_parts(ptr as *const f32, n * 4);
+            for i in 0..n {
+                out[i*4]     = (floats[i*4].clamp(0.0, 1.0) * 255.0) as u8;
+                out[i*4 + 1] = (floats[i*4 + 1].clamp(0.0, 1.0) * 255.0) as u8;
+                out[i*4 + 2] = (floats[i*4 + 2].clamp(0.0, 1.0) * 255.0) as u8;
+                out[i*4 + 3] = (floats[i*4 + 3].clamp(0.0, 1.0) * 255.0) as u8;
+            }
+            self.device.unmap_memory(src_mem);
+        }
+        self.pending[prev] = false;
+        true
+    }
+
     /// 取得复用的主命令缓冲并开始记录。
     unsafe fn begin_frame_cb(&mut self) -> Result<vk::CommandBuffer, String> {
         if self.cb == vk::CommandBuffer::null() {
@@ -237,6 +267,7 @@ impl Gpu {
     }
 
     /// 结束记录、提交到 fence 并等待（仅此一次等待）。
+    /// 提交本帧命令，**不等待**：等待推迟到下一帧开始时，后处理允许一帧延迟。
     unsafe fn end_frame_cb(&mut self, cb: vk::CommandBuffer, slot: usize) -> Result<(), String> {
         self.device.end_command_buffer(cb).map_err(|e| format!("end: {:?}", e))?;
         if self.fence[slot] == vk::Fence::null() {
@@ -247,9 +278,6 @@ impl Gpu {
         self.device.queue_submit(self.queue,
             &[vk::SubmitInfo::default().command_buffers(&[cb])], self.fence[slot])
             .map_err(|e| format!("submit: {:?}", e))?;
-        self.device.wait_for_fences(&[self.fence[slot]], true, u64::MAX)
-            .map_err(|e| format!("wait: {:?}", e))?;
-        self.device.reset_fences(&[self.fence[slot]]).map_err(|e| format!("reset fence {:?}", e))?;
         Ok(())
     }
 
@@ -382,13 +410,22 @@ impl Gpu {
         if self.cap < n {
             if self.out_buf != vk::Buffer::null() { self.device.destroy_buffer(self.out_buf, None); }
             if self.out_mem != vk::DeviceMemory::null() { self.device.free_memory(self.out_mem, None); }
-            if self.read_buf != vk::Buffer::null() { self.device.destroy_buffer(self.read_buf, None); }
-            if self.read_mem != vk::DeviceMemory::null() { self.device.free_memory(self.read_mem, None); }
+            if self.read_buf != vk::Buffer::null() { self.device.destroy_buffer(self.read_buf, None); self.destroyed += 1; }
+            if self.read_mem != vk::DeviceMemory::null() { self.device.free_memory(self.read_mem, None); self.destroyed += 1; }
+            if self.read_buf_b != vk::Buffer::null() { self.device.destroy_buffer(self.read_buf_b, None); self.destroyed += 1; }
+            if self.read_mem_b != vk::DeviceMemory::null() { self.device.free_memory(self.read_mem_b, None); self.destroyed += 1; }
+            if self.out_buf != vk::Buffer::null() { self.destroyed += 2; }
             let (ob, om) = self.buffer((n * 16) as u64,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
             let (rb, rm) = self.buffer((n * 16) as u64,
                 vk::BufferUsageFlags::TRANSFER_DST, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)?;
-            self.out_buf = ob; self.out_mem = om; self.read_buf = rb; self.read_mem = rm; self.cap = n;
+            // 双套读回缓冲：本帧写一组，上一帧的结果从另一组取，实现延迟读回
+            let (rb2, rm2) = self.buffer((n * 16) as u64,
+                vk::BufferUsageFlags::TRANSFER_DST, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)?;
+            self.out_buf = ob; self.out_mem = om; self.read_buf = rb; self.read_mem = rm;
+            self.read_buf_b = rb2; self.read_mem_b = rm2;
+            self.cap = n;
+            self.pending = [false; 2];
         }
         let info = [vk::DescriptorBufferInfo::default().buffer(self.out_buf).range((n * 16) as u64)];
         let image_info = [vk::DescriptorImageInfo::default().image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
@@ -433,7 +470,8 @@ impl Gpu {
                 .buffer(self.out_buf).size((n * 16) as u64);
             self.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[b], &[]);
-            self.device.cmd_copy_buffer(cb, self.out_buf, self.read_buf,
+            let dst = if self.flip == 0 { self.read_buf } else { self.read_buf_b };
+            self.device.cmd_copy_buffer(cb, self.out_buf, dst,
                 &[vk::BufferCopy::default().size((n * 16) as u64)]);
         }
         let slot = self.flip;
@@ -441,17 +479,8 @@ impl Gpu {
         self.flip = 1 - self.flip;
         self.pending[slot] = true;
         self.last_n = n;
-        let ptr = self.device.map_memory(self.read_mem, 0, (n * 16) as u64, vk::MemoryMapFlags::empty())
-            .map_err(|e| format!("map: {:?}", e))?;
-        let floats = std::slice::from_raw_parts(ptr as *const f32, n * 4);
-        for i in 0..n {
-            let (r, g, b, a) = (floats[i*4], floats[i*4+1], floats[i*4+2], floats[i*4+3]);
-            out[i*4] = (r.clamp(0.0,1.0)*255.0) as u8;
-            out[i*4+1] = (g.clamp(0.0,1.0)*255.0) as u8;
-            out[i*4+2] = (b.clamp(0.0,1.0)*255.0) as u8;
-            out[i*4+3] = (a.clamp(0.0,1.0)*255.0) as u8;
-        }
-        self.device.unmap_memory(self.read_mem);
+        // 本帧只提交，不等待；输出由上一帧的结果填充（后处理允许一帧延迟）。
+        self.collect_previous(out, n);
         Ok(())
     }
 }
@@ -585,11 +614,17 @@ pub extern "system" fn Java_fw_NativeBridge_registerPass(
                                 .stage(stage).layout(gpu.pipe_layout)];
                             match gpu.device.create_compute_pipelines(gpu.cache, &ci, None) {
                                 Ok(ps) => {
+                                    gpu.created += 2;
                                     gpu.shaders.push(shader);
                                     gpu.pipelines.push(ps[0]);
                                     (gpu.pipelines.len() - 1) as i32
                                 }
-                                Err(_) => -1,
+                                Err(e) => {
+                                    // 管线创建失败时模块必须销毁，否则每次失败都漏一个句柄
+                                    gpu.device.destroy_shader_module(shader, None);
+                                    log(&format!("pipeline create failed: {:?}", e));
+                                    -1
+                                }
                             }
                         }
                         Err(_) => -1,
@@ -607,8 +642,14 @@ pub extern "system" fn Java_fw_NativeBridge_clearPasses(_env: *mut c_void, _this
     let mut g = GPU.lock().unwrap();
     if let Some(gpu) = g.0.as_mut() {
         unsafe {
-            for p in gpu.pipelines.drain(..) { gpu.device.destroy_pipeline(p, None); }
-            for s in gpu.shaders.drain(..) { gpu.device.destroy_shader_module(s, None); }
+            for p in gpu.pipelines.drain(..) {
+                gpu.device.destroy_pipeline(p, None);
+                gpu.destroyed += 1;
+            }
+            for s in gpu.shaders.drain(..) {
+                gpu.device.destroy_shader_module(s, None);
+                gpu.destroyed += 1;
+            }
         }
     }
 }
