@@ -74,6 +74,14 @@ public final class NativeBridge {
     /** 把缓冲绑到通道槽位：0 对应 binding 0，1 对应 binding 3；id 传 0 恢复默认。 */
     public static native int bindBuffer(int slot, int id);
 
+    /** 设置输出格式：0 = RGBA8（每像素 4 字节），1 = RGBA32F（每像素 16 字节原始浮点）。 */
+    public static native int setOutputFormat(int format);
+
+    /** 按当前输出格式计算 out 缓冲所需字节数。 */
+    public static int outBytes(int width, int height, int format) {
+        return width * height * (format == 1 ? 16 : 4);
+    }
+
     /** 创建输入纹理；format 0 = RGBA8，1 = RGBA16F。 */
     public static native int createTexture(int id, int width, int height, int format);
 

@@ -82,6 +82,8 @@ struct Gpu {
     /// 当前绑到 binding 0 与 binding 3 的资源 id（0 表示用默认缓冲）。
     bound0: u32,
     bound3: u32,
+    /// 输出格式：0 = RGBA8（每像素 4 字节），1 = RGBA32F（每像素 16 字节，原始浮点）。
+    out_format: u32,
     /// 上一次 render 的 dispatch / 提交后检查耗时（微秒）。
     last_dispatch_us: u32,
     last_readback_us: u32,
@@ -221,7 +223,7 @@ impl Gpu {
                  flip: 0, pending: [false; 2], last_n: 0, created: 0, destroyed: 0,
                  textures: std::collections::HashMap::new(), bound_tex: 0,
                  resources: std::collections::HashMap::new(), bound0: 0, bound3: 0,
-                 device_info: info, last_dispatch_us: 0, last_readback_us: 0,
+                 out_format: 0, device_info: info, last_dispatch_us: 0, last_readback_us: 0,
                  cache };
         // binding 3 必须始终有效：Java 侧没有 depth 时用一个 1 个 float 的零缓冲代替。
         let (db, dm) = gpu.buffer(4, vk::BufferUsageFlags::STORAGE_BUFFER,
@@ -284,6 +286,13 @@ impl Gpu {
         let bytes = (n * 16) as u64;
         if let Ok(ptr) = self.device.map_memory(src_mem, 0, bytes, vk::MemoryMapFlags::empty()) {
             let floats = std::slice::from_raw_parts(ptr as *const f32, n * 4);
+            if self.out_format == 1 {
+                // 原始浮点直出：调用方拿到的是每像素 4 个 float，不经过 8 位量化
+                std::ptr::copy_nonoverlapping(ptr as *const u8, out.as_mut_ptr(), (n * 16) as usize);
+                self.device.unmap_memory(src_mem);
+                self.pending[prev] = false;
+                return true;
+            }
             for i in 0..n {
                 out[i*4]     = (floats[i*4].clamp(0.0, 1.0) * 255.0) as u8;
                 out[i*4 + 1] = (floats[i*4 + 1].clamp(0.0, 1.0) * 255.0) as u8;
@@ -661,7 +670,15 @@ pub extern "system" fn Java_fw_NativeBridge_render(
     if out.is_null() || scene.is_null() { return 3; }
     let n = (w as usize) * (h as usize);
     let sn = (sw as usize) * (sh as usize);
-    let buf = unsafe { std::slice::from_raw_parts_mut(out as *mut u8, n * 4) };
+    // 输出缓冲的大小取决于当前输出格式：RGBA8 是 n*4，RGBA32F 是 n*16
+    let out_bytes = {
+        let g = GPU.lock().unwrap();
+        match g.0.as_ref() {
+            Some(gpu) if gpu.out_format == 1 => n * 16,
+            _ => n * 4,
+        }
+    };
+    let buf = unsafe { std::slice::from_raw_parts_mut(out as *mut u8, out_bytes) };
     let scene_buf = unsafe { std::slice::from_raw_parts(scene as *const u8, sn * 4) };
     let depth = if depth_w > 0 && depth_h > 0 && !depth_obj.is_null() {
         let dptr = unsafe { direct_addr(env, depth_obj) };
@@ -874,6 +891,18 @@ pub extern "system" fn Java_fw_NativeBridge_bindBuffer(
             }
             0
         }
+        None => 5,
+    }
+}
+
+/// 设置输出格式：0 = RGBA8（每像素 4 字节）、1 = RGBA32F（每像素 16 字节）。
+#[no_mangle]
+pub extern "system" fn Java_fw_NativeBridge_setOutputFormat(
+    _env: *mut c_void, _this: *mut c_void, format: i32,
+) -> i32 {
+    let mut g = GPU.lock().unwrap();
+    match g.0.as_mut() {
+        Some(gpu) => { gpu.out_format = format.clamp(0, 1) as u32; 0 }
         None => 5,
     }
 }

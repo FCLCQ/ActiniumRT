@@ -34,6 +34,8 @@
 | `createTexture(id, w, h, format)` | 创建输入纹理，format 0 = RGBA8、1 = RGBA16F |
 | `uploadTexture(id, ByteBuffer, size)` | 上传纹理内容，内部走 staging + 屏障 |
 | `bindTexture(id)` | 把纹理接到 binding 1；0 恢复场景色 |
+| `setOutputFormat(format)` | 0 = RGBA8（每像素 4 字节），1 = RGBA32F（每像素 16 字节原始浮点） |
+| `outBytes(w, h, format)` | 按格式算出调用方应分配的 out 字节数 |
 
 `render()` 只提交一次、只等一个 fence；结果延迟一帧交付（帧首用 `vkGetFenceStatus`
 非阻塞检查上一帧），后处理允许这种延迟，因此没有画质代价。
