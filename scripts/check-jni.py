@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # （Java 类文件, 相对仓库根目录的原生库）
 PAIRS = [
     ("src/framework/java/actrt/NativeBridge.java",
-     "src/main/resources/assets/actfx/native/arm64-v8a/libactfx.so"),
+     "src/main/resources/assets/actrt/native/arm64-v8a/libactrt.so"),
 ]
 
 # native 声明，例如 `public static native int rtInit();`

@@ -42,13 +42,13 @@ Minecraft 客户端线程
    告知着色器。没有深度时绑定单 float 零缓冲区并把 `depthValid` 置 0。着色器侧用
    `native/fx/shaders/effect.comp` 中的 `sceneDepth(ivec2 p)`，`pass_vignette` 不读深度。
 
-**兼容包。** 为了让 deferred 管线保持激活，框架内置 `assets/actfx/compat/actfx-compat.zip`：
+**兼容包。** 为了让 deferred 管线保持激活，框架内置 `assets/actrt/compat/actrt-compat.zip`：
 一套最小的直通着色器，其 `composite.fsh` 引用 `depthtex1`/`depthtex2`，使 Iris 保留深度副本。
 `preInit` 阶段 `CompatPack.install()` 把 zip 解压到 `<游戏目录>/shaderpacks/`，向
 `<游戏目录>/config/shaders.properties` 写入 `shaderPack` 与 `enableShaders=true`，并通过
 `Iris.irisConfig` 的 `setShaderPackName`、`setShadersEnabled` 更新运行中的配置。
 `CompatPack.ensureActive()` 在第一个有世界的帧执行，若管线仍非 deferred 就调用一次
-`Iris.loadShaderpack()`。`-Dactfx.noCompatPack=true` 可整体关闭；其他光影包不受支持，因为它们
+`Iris.loadShaderpack()`。`-Dactrt.noCompatPack=true` 可整体关闭；其他光影包不受支持，因为它们
 未必暴露深度副本。
 
 ## JNI 约定
@@ -63,7 +63,7 @@ Minecraft 客户端线程
 ## Android 相关
 
 * `.so` 解压到 `java.io.tmpdir`（应用私有目录），绝不写到 `/sdcard`。
-* jar 内置 `assets/actfx/native/arm64-v8a/libactfx.so`。
+* jar 内置 `assets/actrt/native/arm64-v8a/libactrt.so`。
 * 原生设备来自**系统 Vulkan loader**（测试机为 Adreno），与游戏自身使用的 loader 相互独立。
 
 ## 为什么放在 GUI pass

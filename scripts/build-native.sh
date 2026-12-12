@@ -33,15 +33,15 @@ done
 
 cargo build --release --target "$TARGET"
 
-# 产物名：Unix 为 libactfx.so，Windows 的 cdylib 是 actfx.dll（没有 lib 前缀）。
+# 产物名：Unix 为 libactrt.so，Windows 的 cdylib 是 actrt.dll（没有 lib 前缀）。
 if [ "$LIB_SUFFIX" = "dll" ]; then
-    FX_SRC="actfx.dll"
-    FX_NAME="actfx.dll"
+    FX_SRC="actrt.dll"
+    FX_NAME="actrt.dll"
 else
-    FX_SRC="libactfx.so"
-    FX_NAME="libactfx.so"
+    FX_SRC="libactrt.so"
+    FX_NAME="libactrt.so"
 fi
 OUT="$ROOT/src/main/resources/assets"
-mkdir -p "$OUT/actfx/native/$ABI"
-cp "target/$TARGET/release/$FX_SRC" "$OUT/actfx/native/$ABI/$FX_NAME"
-echo "done: $OUT/actfx/native/$ABI/$FX_NAME"
+mkdir -p "$OUT/actrt/native/$ABI"
+cp "target/$TARGET/release/$FX_SRC" "$OUT/actrt/native/$ABI/$FX_NAME"
+echo "done: $OUT/actrt/native/$ABI/$FX_NAME"

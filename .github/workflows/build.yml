@@ -34,7 +34,7 @@ jobs:
         run: |
           python3 - <<'PY'
           paths = [
-              'src/main/resources/assets/actfx/native/arm64-v8a/libactfx.so',
+              'src/main/resources/assets/actrt/native/arm64-v8a/libactrt.so',
           ]
           for p in paths:
               data = open(p, 'rb').read(20)
@@ -90,7 +90,7 @@ jobs:
           import json, sys, zipfile
           z = zipfile.ZipFile(sys.argv[1])
           names = set(z.namelist())
-          for need in ('assets/actfx/native/arm64-v8a/libactfx.so',
+          for need in ('assets/actrt/native/arm64-v8a/libactrt.so',
                        'mcmod.info',
                        'actrt/ActiniumRt.class',
                        'actrt/NativeBridge.class'):
@@ -163,9 +163,9 @@ jobs:
               d = open(p, 'rb').read(0x40)
               assert d[:2] == b'MZ', p + ' 不是 PE 文件'
           base = pathlib.Path('src/main/resources/assets')
-          elf_ok(base/'actfx/native/arm64-v8a/libactfx.so', 183)
-          elf_ok(base/'actfx/native/linux-x86_64/libactfx.so', 62)
-          pe_ok(base/'actfx/native/windows-x86_64/actfx.dll')
+          elf_ok(base/'actrt/native/arm64-v8a/libactrt.so', 183)
+          elf_ok(base/'actrt/native/linux-x86_64/libactrt.so', 62)
+          pe_ok(base/'actrt/native/windows-x86_64/actrt.dll')
           print('ok: 3 个平台的框架产物都在')
           PY
           python3 scripts/check-jni.py

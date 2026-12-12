@@ -7,7 +7,7 @@ import java.io.OutputStream;
 import java.nio.ByteBuffer;
 
 /**
- * 加载随包附带的原生特效库（assets/actfx/native/arm64-v8a/libactfx.so）。
+ * 加载随包附带的原生特效库（assets/actrt/native/arm64-v8a/libactrt.so）。
  *
  * 该库会被解压到 JVM 临时目录，因为 Android 的链接器不允许对共享存储中的文件调用
  * dlopen。
@@ -23,10 +23,10 @@ public final class NativeBridge {
         if (loaded) return available;
         loaded = true;
         try {
-            File dir = new File(System.getProperty("java.io.tmpdir", "."), "actfx-native");
-            File out = new File(dir, "libactfx.so");
+            File dir = new File(System.getProperty("java.io.tmpdir", "."), "actrt-native");
+            File out = new File(dir, "libactrt.so");
             if (!dir.exists()) dir.mkdirs();
-            InputStream in = NativeBridge.class.getResourceAsStream("/assets/actfx/native/arm64-v8a/libactfx.so");
+            InputStream in = NativeBridge.class.getResourceAsStream("/assets/actrt/native/arm64-v8a/libactrt.so");
             if (in == null) { error = "asset missing"; return false; }
             try (OutputStream os = new FileOutputStream(out)) {
                 byte[] buf = new byte[64 * 1024];

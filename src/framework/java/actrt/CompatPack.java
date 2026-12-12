@@ -15,15 +15,15 @@ import java.util.Properties;
 /**
  * 随包附带的 Iris 兼容着色器包。
  *
- * <p>actfx 需要自己的着色器包：一组最小的直通着色器，用来保持 Iris 的延迟管线
+ * <p>本框架需要自己的着色器包：一组最小的直通着色器，用来保持 Iris 的延迟管线
  * 处于活动状态，从而拿到真实场景深度。不支持其他着色器包（它们未必暴露我们依赖
- * 的深度拷贝），因此除非设置 {@code -Dactfx.noCompatPack=true}，
+ * 的深度拷贝），因此除非设置 {@code -Dactrt.noCompatPack=true}，
  * 本包会被无条件安装并选中。
  */
 public final class CompatPack {
-    private static final String PACK_NAME = "actfx-compat.zip";
-    private static final String RESOURCE = "/assets/actfx/compat/actfx-compat.zip";
-    private static final boolean DISABLED = Boolean.getBoolean("actfx.noCompatPack");
+    private static final String PACK_NAME = "actrt-compat.zip";
+    private static final String RESOURCE = "/assets/actrt/compat/actrt-compat.zip";
+    private static final boolean DISABLED = Boolean.getBoolean("actrt.noCompatPack");
     private static boolean installed;
     private static boolean ensureTried;
 
@@ -32,7 +32,7 @@ public final class CompatPack {
     /** preInit 阶段：安装该包，在运行中的 Iris 配置里选中它，并把这个选择持久化。 */
     public static void install() {
         if (DISABLED) {
-            FrameworkMod.LOG.info("compat pack disabled by actfx.noCompatPack");
+            FrameworkMod.LOG.info("compat pack disabled by actrt.noCompatPack");
             return;
         }
         if (installed) return;
@@ -66,7 +66,7 @@ public final class CompatPack {
             props.setProperty("shaderPack", PACK_NAME);
             props.setProperty("enableShaders", "true");
             try (OutputStream os = new FileOutputStream(irisCfg)) {
-                props.store(os, "actfx: bundled compatibility shaderpack");
+                props.store(os, "actrt: bundled compatibility shaderpack");
             }
             FrameworkMod.LOG.info("compat pack: path={} selected={} liveApplied={}",
                     out.getAbsolutePath(), PACK_NAME, live);

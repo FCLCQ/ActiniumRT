@@ -70,7 +70,7 @@ public final class EffectComposite {
             if (prevDepth) GlStateManager.enableDepth(); else GlStateManager.disableDepth();
             GlStateManager.depthMask(prevDepthMask);
         } catch (Throwable t) {
-            if (!warned) { warned = true; System.out.println("[actfx] composite failed: " + t); }
+            if (!warned) { warned = true; System.out.println("[actrt] composite failed: " + t); }
         }
     }
 }

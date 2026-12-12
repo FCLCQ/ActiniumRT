@@ -9,11 +9,11 @@ Minecraft 1.12.2 配 **Outlands** 加载器（测试基线 `2026.12.05`）。模
 
 先看屏幕顶部的状态行：
 
-* `actfx: native unavailable (...)`：`.so` 没能加载。Android 要求它位于应用私有目录，框架会把它
-  解压到 `java.io.tmpdir`。换过 jar 之后请删掉缓存里的 `<应用缓存>/actfx-native/libactfx.so`，
+* `actrt: native unavailable (...)`：`.so` 没能加载。Android 要求它位于应用私有目录，框架会把它
+  解压到 `java.io.tmpdir`。换过 jar 之后请删掉缓存里的 `<应用缓存>/actrt-native/libactrt.so`，
   让新库重新解压。
-* `actfx: init failed rc=N`：Vulkan 设备创建失败。确认设备提供计算队列，且 `libvulkan.so` 可加载。
-* `actfx: effect failed rc=N`：逐帧调用失败，查 stderr 或 `ACTFX_LOG` 指定的文件。
+* `actrt: init failed rc=N`：Vulkan 设备创建失败。确认设备提供计算队列，且 `libvulkan.so` 可加载。
+* `actrt: effect failed rc=N`：逐帧调用失败，查 stderr 或 `ACTRT_LOG` 指定的文件。
 
 ## 自带玩法效果吗？
 

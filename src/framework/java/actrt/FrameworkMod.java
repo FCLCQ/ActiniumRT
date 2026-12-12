@@ -19,9 +19,9 @@ import java.nio.ByteBuffer;
  * 把原生着色器换成自己的特效即可；其余管线保持不变。
  */
 public class FrameworkMod {
-    public static final String MODID = "actfx";
+    public static final String MODID = "actrt";
     private static FrameworkMod instance;
-    public static final Logger LOG = LogManager.getLogger("actfx");
+    public static final Logger LOG = LogManager.getLogger("actrt");
 
     private static String status = null;
     private static long statusUntil = 0L;
@@ -51,18 +51,18 @@ public class FrameworkMod {
 
     private void start() {
         if (!NativeBridge.ensureLoaded()) {
-            status = "actfx: native unavailable (" + NativeBridge.error() + ")";
+            status = "actrt: native unavailable (" + NativeBridge.error() + ")";
             LOG.warn("native library unavailable: {}", NativeBridge.error());
             return;
         }
         int rc = NativeBridge.init();
         if (rc == 0) {
-            Runtime.getRuntime().addShutdownHook(new Thread(NativeBridge::shutdown, "actfx-cache"));
+            Runtime.getRuntime().addShutdownHook(new Thread(NativeBridge::shutdown, "actrt-cache"));
         }
         ShaderReloader.tick();
         status = rc == 0
-                ? "actfx: native ready (" + NativeBridge.passCount() + " passes)"
-                : "actfx: init failed rc=" + rc;
+                ? "actrt: native ready (" + NativeBridge.passCount() + " passes)"
+                : "actrt: init failed rc=" + rc;
         statusUntil = System.currentTimeMillis() + 6000;
         LOG.warn("native init rc={}", rc);
     }
@@ -146,7 +146,7 @@ public class FrameworkMod {
             }
         }
         if (rc != 0) {
-            status = "actfx: effect failed rc=" + rc;
+            status = "actrt: effect failed rc=" + rc;
             statusUntil = System.currentTimeMillis() + 3000;
             return;
         }

@@ -14,7 +14,7 @@ const JNI_GET_DIRECT_BUFFER_ADDRESS: usize = 230;
 mod platform;
 
 fn log(msg: &str) {
-    eprintln!("[actfx] {}", msg);
+    eprintln!("[actrt] {}", msg);
     if let Ok(path) = std::env::var("ACTFX_LOG") {
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -123,7 +123,7 @@ impl Gpu {
     unsafe fn new() -> Result<Gpu, String> {
         let entry = system_entry()?;
         let app = vk::ApplicationInfo::default()
-            .application_name(CStr::from_bytes_with_nul(b"actfx\0").unwrap())
+            .application_name(CStr::from_bytes_with_nul(b"actrt\0").unwrap())
             .api_version(vk::make_api_version(0, 1, 1, 0));
         let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)
             .map_err(|e| format!("instance: {:?}", e))?;
@@ -292,14 +292,14 @@ impl Gpu {
         Ok(gpu)
     }
 
-    const CACHE_PATH: &'static str = "config/actfx/pipeline_cache.bin";
+    const CACHE_PATH: &'static str = "config/actrt/pipeline_cache.bin";
 
     unsafe fn load_cache(device: &ash::Device) -> vk::PipelineCache {
         if let Ok(data) = std::fs::read(Self::CACHE_PATH) {
             if data.len() >= 4 && data.len() % 4 == 0 {
                 if let Ok(cache) = device.create_pipeline_cache(
                     &vk::PipelineCacheCreateInfo::default().initial_data(&data), None) {
-                    eprintln!("[actfx] pipeline cache loaded ({} bytes)", data.len());
+                    eprintln!("[actrt] pipeline cache loaded ({} bytes)", data.len());
                     return cache;
                 }
             }
@@ -316,7 +316,7 @@ impl Gpu {
             }
             let bytes: Vec<u8> = data.iter().flat_map(|w| w.to_le_bytes()).collect();
             if std::fs::write(Self::CACHE_PATH, bytes).is_ok() {
-                eprintln!("[actfx] pipeline cache saved");
+                eprintln!("[actrt] pipeline cache saved");
             }
         }
     }
@@ -706,7 +706,7 @@ impl Drop for Gpu {
             dev.destroy_command_pool(self.pool, None);
             dev.destroy_device(None);
             self.instance.destroy_instance(None);
-            eprintln!("[actfx] GPU resources released");
+            eprintln!("[actrt] GPU resources released");
         }
     }
 }

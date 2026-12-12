@@ -12,7 +12,7 @@ import java.util.List;
 import org.lwjgl.BufferUtils;
 
 /**
- * 从 <instance>/config/actfx/shaders/*.spv 加载用户自行编译的 SPIR-V 通道，
+ * 从 <instance>/config/actrt/shaders/*.spv 加载用户自行编译的 SPIR-V 通道，
  * 目录变化时重新加载。在 PC 上编译，例如：
  *
  *   glslangValidator -V --target-env vulkan1.3 -o effect.spv effect.comp
@@ -25,7 +25,7 @@ public final class ShaderReloader {
 
     private static File dir() {
         if (dir == null) {
-            dir = new File(System.getProperty("user.dir", "."), "config/actfx/shaders");
+            dir = new File(System.getProperty("user.dir", "."), "config/actrt/shaders");
         }
         return dir;
     }
