@@ -172,6 +172,8 @@ public final class RtReportCommand extends CommandBase {
                 + " downscale=" + RtConfig.downscale
                 + " radius=" + RtConfig.shadowRadius
                 + " ao=" + RtConfig.aoStrength + "/" + RtConfig.aoSamples
+                + " aoEffective=" + RtPass.effectiveAoSamples()
+                + " adaptive=" + RtConfig.adaptiveAo
                 + " plants=" + RtConfig.plantShadows
                 + " player=" + RtConfig.playerShadow
                 + " lights=" + RtConfig.dynamicLights + "/" + RtConfig.lightShadows

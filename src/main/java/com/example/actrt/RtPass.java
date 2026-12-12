@@ -52,6 +52,36 @@ public final class RtPass {
     private static long perfBuildNs, perfNativeNs;
     private static int lastSlowLogFrame;
     private static boolean lastAnyLight;
+    /** 自适应 AO：高于上限降样本，低于下限回升，带滞回避免抖动。 */
+    private static final long AO_HIGH_NS = 9_000_000L;
+    private static final long AO_LOW_NS = 5_500_000L;
+    private static final int AO_LOW_SAMPLES = 4;
+    private static int adaptiveAoSamples;
+    private static int lastAdaptiveFrame;
+    /** 当前实际生效的 AO 样本数，供 report 与日志使用。 */
+    public static int effectiveAoSamples() {
+        return adaptiveAoSamples > 0 ? adaptiveAoSamples : RtConfig.aoSamples;
+    }
+
+    private static void adaptAoSamples() {
+        if (!RtConfig.adaptiveAo || RtConfig.aoStrength <= 0) {
+            adaptiveAoSamples = 0;
+            return;
+        }
+        if (rtFrame - lastAdaptiveFrame < 120) return;   // 每 120 帧最多调整一次
+        lastAdaptiveFrame = rtFrame;
+        int base = RtConfig.aoSamples;
+        if (lastNativeNs > AO_HIGH_NS && adaptiveAoSamples != AO_LOW_SAMPLES) {
+            adaptiveAoSamples = AO_LOW_SAMPLES;
+            System.out.println("[ActiniumRT] adaptiveAO: native=" + (lastNativeNs / 1000000)
+                    + "ms -> samples=" + adaptiveAoSamples);
+        } else if (lastNativeNs < AO_LOW_NS && adaptiveAoSamples == AO_LOW_SAMPLES
+                && base > AO_LOW_SAMPLES) {
+            adaptiveAoSamples = 0;   // 回到配置值
+            System.out.println("[ActiniumRT] adaptiveAO: native=" + (lastNativeNs / 1000000)
+                    + "ms -> samples=" + base);
+        }
+    }
     /** 最近一帧的场景构建与原生调用耗时（纳秒），不受 debugStats 影响。 */
     public static long lastBuildNs, lastNativeNs;
     /** rtSetLightGrid 的最近返回码与累计上传次数；-1 表示尚未调用。 */
@@ -183,13 +213,14 @@ public final class RtPass {
                         SceneGeometry.transVertexCount, SceneGeometry.dynVertices,
                         SceneGeometry.dynVertexCount, SceneGeometry.shadowVertices,
                         SceneGeometry.shadowVertexCount, RtConfig.aoStrength,
-                        RtConfig.aoSamples | (RtConfig.lightShadows ? 0x100 : 0)
+                        effectiveAoSamples() | (RtConfig.lightShadows ? 0x100 : 0)
                                 | (mc.gameSettings.thirdPersonView != 0 ? 0x200 : 0),
                         vpBuf, shadowCam, shadowOut, SceneLights.buffer(), SceneLights.count,
                         lightOut, SceneGeometry.staticRevision());
                 long t2 = System.nanoTime();
                 lastBuildNs = t1 - t0;
                 lastNativeNs = t2 - t1;
+                adaptAoSamples();
                 // 原生耗时明显偏高时隔一段时间提示一次，不必开 debugStats 才能发现回归。
                 if (lastNativeNs > 8_000_000L && (rtFrame - lastSlowLogFrame) > 300) {
                     lastSlowLogFrame = rtFrame;
