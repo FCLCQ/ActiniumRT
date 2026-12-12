@@ -694,13 +694,10 @@ impl Rt {
             self.desc_dirty = true;
         }
         if self.prev_vp == vk::Buffer::null() {
-            // host-visible：每帧只写 64 字节的上一帧 VP，没必要为此提交一次命令并等空闲。
-            let (vb, vm) = self.create_host_buffer(64, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+            let (vb, vm) = self.create_dev_buffer(64,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST)?;
             let zeros = [0u8; 64];
-            let ptr = self.device.map_memory(vm, 0, 64, vk::MemoryMapFlags::empty())
-                .map_err(|e| format!("map prev_vp {:?}", e))?;
-            std::ptr::copy_nonoverlapping(zeros.as_ptr(), ptr as *mut u8, 64);
-            self.device.unmap_memory(vm);
+            self.upload(vb, &zeros);
             self.prev_vp = vb; self.prev_vp_mem = vm;
         }
         if self.light_buffer == vk::Buffer::null() {
@@ -953,11 +950,10 @@ impl Rt {
         }
         self.last_stats = (dark, (sum / (w * h) as u64) as u32);
         let vbytes: &[u8] = std::slice::from_raw_parts(vp.as_ptr() as *const u8, 64);
-        // 直接写映射内存：去掉一次提交与 device_wait_idle
-        if let Ok(ptr) = self.device.map_memory(self.prev_vp_mem, 0, 64, vk::MemoryMapFlags::empty()) {
-            std::ptr::copy_nonoverlapping(vbytes.as_ptr(), ptr as *mut u8, 64);
-            self.device.unmap_memory(self.prev_vp_mem);
-        }
+        // 必须在本帧 dispatch 完成之后再写：着色器读的是"上一帧"的 VP，
+        // 若在提交后立刻写 host-visible 内存，GPU 可能读到当前帧的值，
+        // 时域重投影会把历史固定在同一位置（表现为移动时部分屏幕的遮挡消失）。
+        self.upload(self.prev_vp, vbytes);
         Ok(())
     }
 }

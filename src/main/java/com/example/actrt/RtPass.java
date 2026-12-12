@@ -52,6 +52,12 @@ public final class RtPass {
     private static long perfBuildNs, perfNativeNs;
     private static int lastSlowLogFrame;
     private static boolean lastAnyLight;
+    /** 每个 pass 的结局：用于判断"阴影不跟着动"是否因为这一帧根本没跑。 */
+    private static final int R_NONE = 0, R_NO_CONTENT = 1, R_SAME_CAM_SKIP = 2,
+            R_EMPTY_SCENE = 3, R_NATIVE_FAIL = 4, R_RAN = 5;
+    private static int lastOutcome = R_NONE;
+    private static String lastDetail = "";
+    private static int lastLoggedOutcome = -2;
     /** 自适应 AO：高于上限降样本，低于下限回升，带滞回避免抖动。 */
     private static final long AO_HIGH_NS = 9_000_000L;
     private static final long AO_LOW_NS = 5_500_000L;
@@ -61,6 +67,17 @@ public final class RtPass {
     /** 当前实际生效的 AO 样本数，供 report 与日志使用。 */
     public static int effectiveAoSamples() {
         return adaptiveAoSamples > 0 ? adaptiveAoSamples : RtConfig.aoSamples;
+    }
+
+    private static String outcomeName(int o) {
+        switch (o) {
+            case R_NO_CONTENT: return "noContent";
+            case R_SAME_CAM_SKIP: return "sameCamSkip";
+            case R_EMPTY_SCENE: return "emptyScene";
+            case R_NATIVE_FAIL: return "nativeFail";
+            case R_RAN: return "ran";
+            default: return "none";
+        }
     }
 
     private static void adaptAoSamples() {
@@ -159,6 +176,7 @@ public final class RtPass {
             lastAnyLight = RtConfig.dynamicLights && RtConfig.lightStrength > 0
                     && SceneLights.count > 0;
             if (cam[23] <= 0.001f && RtConfig.aoStrength <= 0 && !lastAnyLight) {
+                lastOutcome = R_NO_CONTENT;
                 if (lastShadow != neutral || lastShadowW != hw || lastShadowH != hh) {
                     if (neutral == null || neutral.length != n * 4) neutral = new byte[n * 4];
                     Arrays.fill(neutral, (byte) 255);
@@ -170,7 +188,7 @@ public final class RtPass {
                 return;
             }
             // 相机静止时每隔一帧追踪一次，其余帧复用上一张贴图
-            if (sameCam && (rtFrame & 1) == 1) return;
+            if (sameCam && (rtFrame & 1) == 1) { lastOutcome = R_SAME_CAM_SKIP; return; }
             int rc;
             {
                 long t0 = System.nanoTime();
@@ -189,7 +207,7 @@ public final class RtPass {
                             + " thirdPerson=" + mc.gameSettings.thirdPersonView
                             + " radius=" + RtConfig.shadowRadius);
                 }
-                if (SceneGeometry.vertexCount <= 0) return;
+                if (SceneGeometry.vertexCount <= 0) { lastOutcome = R_EMPTY_SCENE; return; }
                 // 光照网格只在静态几何重建后变化，单独上传一次。
                 if (SceneGeometry.takeLightGridDirty()) {
                     FloatBuffer grid = SceneGeometry.lightGrid();
@@ -217,7 +235,17 @@ public final class RtPass {
                                 | (mc.gameSettings.thirdPersonView != 0 ? 0x200 : 0),
                         vpBuf, shadowCam, shadowOut, SceneLights.buffer(), SceneLights.count,
                         lightOut, SceneGeometry.staticRevision());
+                lastOutcome = R_RAN;
                 long t2 = System.nanoTime();
+                lastDetail = SceneGeometry.lightGridCellCount() > 0
+                        ? ("grid=" + SceneGeometry.lightGridCellCount() + " rev=" + SceneGeometry.staticRevision())
+                        : "grid=none";
+                if (lastOutcome != lastLoggedOutcome && (rtFrame % 60) == 0) {
+                    lastLoggedOutcome = lastOutcome;
+                    System.out.println("[ActiniumRT] pass outcome=" + outcomeName(lastOutcome)
+                            + " cam=" + (sameCam ? "static" : "moving")
+                            + " " + lastDetail + " frame=" + rtFrame);
+                }
                 lastBuildNs = t1 - t0;
                 lastNativeNs = t2 - t1;
                 adaptAoSamples();
