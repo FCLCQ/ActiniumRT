@@ -357,8 +357,9 @@ impl Gpu {
         if self.query_pool != vk::QueryPool::null() && self.pending_passes[prev] > 0 {
             let count = (self.pending_passes[prev] * 2) as usize;
             let mut buf = vec![0u64; count];
+            // WAIT 保证拿到已完成的查询；fence 已 signal，这里不会长时间阻塞
             if self.device.get_query_pool_results(self.query_pool, 0, &mut buf,
-                vk::QueryResultFlags::TYPE_64).is_ok() {
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT).is_ok() {
                 let period = self.instance.get_physical_device_properties(self.phys)
                     .limits.timestamp_period;
                 let mut us = Vec::with_capacity(self.pending_passes[prev] as usize);
@@ -491,6 +492,9 @@ impl Gpu {
             self.device.unmap_memory(self.depth_staging_mem);
         }
         self.begin_frame_cb()?;
+        // 查询池必须在使用前重置，否则时间戳写入无效、读回永远是 0
+        let cb = self.cb;
+        self.device.cmd_reset_query_pool(cb, self.query_pool, 0, 64);
         self.record_uploads(sw, sh, depth_valid);
         self.frame_open = true;
         self.frame_passes = 0;
