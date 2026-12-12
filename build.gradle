@@ -29,7 +29,43 @@ sourceSets {
     main {
         java { srcDir 'src/framework/java' }
     }
+    // 框架单独成为一个可发布的构件：自己的源码树、自己的 jar。
+    framework {
+        java { srcDir 'src/framework/java' }
+    }
 }
+
+// 框架源码要编译，但需要 Minecraft / LWJGL 在类路径上（EffectComposite 用到 GL 与 MC 类）。
+configurations {
+    frameworkImplementation.extendsFrom implementation
+    frameworkCompileOnly.extendsFrom compileOnly
+}
+sourceSets.framework.compileClasspath += sourceSets.main.compileClasspath
+sourceSets.framework.runtimeClasspath += sourceSets.main.runtimeClasspath
+
+// 独立框架 jar：只含 fw.* 与三个平台的原生库，不含模组类与 mcmod.info。
+// 本体仍然把框架编译进自己的 jar，游戏运行时不需要额外依赖；这个 jar 供其它项目复用。
+tasks.register('frameworkJar', Jar) {
+    group = 'build'
+    description = '把框架（fw.* 与 actfx 原生库）打成独立 jar'
+    archiveBaseName = 'actfx'
+    archiveVersion = project.version
+    destinationDirectory = layout.buildDirectory.dir('libs')
+    manifest {
+        attributes(
+            'Implementation-Title': 'ActiniumRT Framework',
+            'Implementation-Version': project.version
+        )
+    }
+    from sourceSets.framework.output
+    include 'fw/**'
+    from('src/main/resources') {
+        include 'assets/actfx/**'
+    }
+}
+
+// 让 build 一并产出框架 jar
+tasks.named('assemble') { dependsOn 'frameworkJar' }
 
 dependencies {
     // Actinium 只在运行时需要：选项页通过反射调用它内置的 Embeddium API，构建期不需要它的 jar。
