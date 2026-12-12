@@ -100,6 +100,19 @@ public final class NativeBridge {
         return width * height * (format == 1 ? 16 : 4);
     }
 
+    /** 开始一帧：上传场景与深度快照，打开命令缓冲。 */
+    public static native int beginFrame(int sceneW, int sceneH, ByteBuffer scene,
+                                        ByteBuffer depth, int depthW, int depthH);
+
+    /** 在已开始的帧里记录一个通道（可多次调用，全部进同一次提交）。 */
+    public static native int framePass(int pass, int width, int height, float time);
+
+    /** 结束一帧：提交一次并延迟读回。 */
+    public static native int endFrame(int width, int height, ByteBuffer out);
+
+    /** 上一帧各通道的 GPU 微秒，写入 u32 数组；返回实际写入数量。 */
+    public static native int passTimings(ByteBuffer outMicros, int count);
+
     /** 创建输入纹理；format 0 = RGBA8，1 = RGBA16F。 */
     public static native int createTexture(int id, int width, int height, int format);
 

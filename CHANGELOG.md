@@ -13,7 +13,9 @@
 - 加速结构：`buildBlas`（三角形汤）与 `buildTlas`（实例缓冲，每项 13 个 float）
 - 输出：RGBA8 或 RGBA32F 浮点直出；`outBytes` 按格式算缓冲大小
 - 诊断：`deviceInfo` 设备与扩展摘要、`lastTimings` 分段耗时、`liveHandles` 泄漏计数
-- 自检：`/actrt fw` 一次跑完缓冲、纹理、BLAS/TLAS、绑定与泄漏检查
+- 帧 API：`beginFrame` / `framePass` / `endFrame`，N 个通道记录进同一次提交
+- GPU 计时：每个通道前后写入 `vkCmdWriteTimestamp`，`passTimings` 读回上一帧的微秒
+- 自检：`/actrt fw` 一次跑完缓冲、纹理、BLAS/TLAS、绑定、帧记录与泄漏检查
 
 ### 工程
 

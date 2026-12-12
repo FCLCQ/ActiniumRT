@@ -93,6 +93,18 @@ struct Gpu {
     as_loader: Option<ash::khr::acceleration_structure::Device>,
     /// 是否启用了 ray_query（着色器里可用的前提）。
     ray_query: bool,
+    /// 帧是否已开始记录；beginFrame 与 endFrame 之间记录各通道。
+    frame_open: bool,
+    /// 本帧已记录的通道数，用于查询槽位。
+    frame_passes: u32,
+    /// 本帧是否提供了深度。
+    depth_valid: bool,
+    /// GPU 计时查询池：每个通道两个查询点。
+    query_pool: vk::QueryPool,
+    /// 上一帧各通道的 GPU 微秒（起点、终点），供 passTimings 读取。
+    pass_us: Vec<u32>,
+    /// 每套读回缓冲对应的通道数，用于读回时解析计时。
+    pending_passes: [u32; 2],
     /// 输出格式：0 = RGBA8（每像素 4 字节），1 = RGBA32F（每像素 16 字节，原始浮点）。
     out_format: u32,
     /// 上一次 render 的 dispatch / 提交后检查耗时（微秒）。
@@ -276,6 +288,8 @@ impl Gpu {
                  textures: std::collections::HashMap::new(), bound_tex: 0,
                  resources: std::collections::HashMap::new(), bound0: 0, bound3: 0,
                  as_loader, ray_query: has_rq,
+                 frame_open: false, frame_passes: 0, depth_valid: false, query_pool: vk::QueryPool::null(),
+                 pass_us: Vec::new(), pending_passes: [0; 2],
                  out_format: 0, device_info: info, last_dispatch_us: 0, last_readback_us: 0,
                  cache };
         // binding 3 必须始终有效：Java 侧没有 depth 时用一个 1 个 float 的零缓冲代替。
@@ -333,6 +347,24 @@ impl Gpu {
             _ => return false,        // 尚未完成：本帧不取结果，避免阻塞
         }
         self.device.reset_fences(&[self.fence[prev]]).ok();
+        if self.query_pool != vk::QueryPool::null() && self.pending_passes[prev] > 0 {
+            let count = (self.pending_passes[prev] * 2) as usize;
+            let mut buf = vec![0u64; count];
+            if self.device.get_query_pool_results(self.query_pool, 0, &mut buf,
+                vk::QueryResultFlags::TYPE_64).is_ok() {
+                let period = self.instance.get_physical_device_properties(self.phys)
+                    .limits.timestamp_period;
+                let mut us = Vec::with_capacity(self.pending_passes[prev] as usize);
+                let mut i = 0;
+                while i + 1 < count {
+                    let d = buf[i + 1].saturating_sub(buf[i]) as f64 * period as f64 / 1000.0;
+                    us.push(d as u32);
+                    i += 2;
+                }
+                self.pass_us = us;
+            }
+        }
+        self.pending_passes[prev] = 0;
         let src = if prev == 0 { self.read_buf } else { self.read_buf_b };
         let src_mem = if prev == 0 { self.read_mem } else { self.read_mem_b };
         if src == vk::Buffer::null() { return false; }
@@ -357,6 +389,175 @@ impl Gpu {
         self.pending[prev] = false;
         true
     }
+
+    /// 确保输出与读回缓冲能容纳 n 个像素（双套读回）。
+    unsafe fn ensure_out(&mut self, n: usize) -> Result<(), String> {
+        if self.cap >= n && self.out_buf != vk::Buffer::null() { return Ok(()); }
+        for (b, m) in [(self.out_buf, self.out_mem), (self.read_buf, self.read_mem),
+                       (self.read_buf_b, self.read_mem_b)] {
+            if b != vk::Buffer::null() { self.device.destroy_buffer(b, None); self.destroyed += 1; }
+            if m != vk::DeviceMemory::null() { self.device.free_memory(m, None); self.destroyed += 1; }
+        }
+        let (ob, om) = self.buffer((n * 16) as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        let (rb, rm) = self.buffer((n * 16) as u64, vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)?;
+        let (rb2, rm2) = self.buffer((n * 16) as u64, vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)?;
+        self.out_buf = ob; self.out_mem = om;
+        self.read_buf = rb; self.read_mem = rm;
+        self.read_buf_b = rb2; self.read_mem_b = rm2;
+        self.cap = n;
+        self.pending = [false; 2];
+        // 重建描述符：binding 0 指向新的输出缓冲
+        let info = [vk::DescriptorBufferInfo::default().buffer(ob).range((n * 16) as u64)];
+        let w = [vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&info)];
+        self.device.update_descriptor_sets(&w, &[]);
+        Ok(())
+    }
+
+    /// 确保查询池存在：每个通道两个查询点，最多 32 个通道。
+    unsafe fn ensure_queries(&mut self) -> Result<(), String> {
+        if self.query_pool == vk::QueryPool::null() {
+            self.query_pool = self.device.create_query_pool(&vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP).query_count(64), None)
+                .map_err(|e| format!("query pool {:?}", e))?;
+            self.created += 1;
+            self.pass_us = vec![0; 64];
+        }
+        Ok(())
+    }
+
+    /// 开始一帧：上传场景与深度，打开命令缓冲并记录上传与屏障。
+    unsafe fn frame_begin(&mut self, sw: u32, sh: u32, scene: &[u8],
+                          depth: Option<&[f32]>, dw: u32, dh: u32) -> Result<(), String> {
+        if self.frame_open { return Err("frame already open".into()); }
+        self.ensure_scene(sw, sh)?;
+        self.ensure_queries()?;
+        let depth_len = depth.map(|d| d.len()).unwrap_or(0);
+        let depth_valid = depth_len > 0 && dw > 0 && dh > 0;
+        if depth_valid { self.ensure_depth(depth_len)?; }
+        let sptr = self.device.map_memory(self.scene_staging_mem, 0, (sw as u64) * (sh as u64) * 4,
+            vk::MemoryMapFlags::empty()).map_err(|e| format!("map scene {:?}", e))?;
+        std::ptr::copy_nonoverlapping(scene.as_ptr(), sptr as *mut u8, (sw as u64 * sh as u64 * 4) as usize);
+        self.device.unmap_memory(self.scene_staging_mem);
+        if depth_valid {
+            let d = depth.unwrap();
+            let dptr = self.device.map_memory(self.depth_staging_mem, 0, (depth_len * 4) as u64,
+                vk::MemoryMapFlags::empty()).map_err(|e| format!("map depth {:?}", e))?;
+            std::ptr::copy_nonoverlapping(d.as_ptr() as *const u8, dptr as *mut u8, depth_len * 4);
+            self.device.unmap_memory(self.depth_staging_mem);
+        }
+        self.begin_frame_cb()?;
+        self.record_uploads(sw, sh, depth_valid);
+        self.frame_open = true;
+        self.frame_passes = 0;
+        self.depth_valid = depth_valid;
+        Ok(())
+    }
+
+    /// 记录上传与图像布局转换到当前命令缓冲。
+    unsafe fn record_uploads(&mut self, sw: u32, sh: u32, depth_valid: bool) {
+        let cb = self.cb;
+        let img = self.scene_img;
+        let rng = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+        let to_dst = vk::ImageMemoryBarrier::default()
+            .old_layout(vk::ImageLayout::UNDEFINED).new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .image(img).subresource_range(rng)
+            .src_access_mask(vk::AccessFlags::empty()).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+        self.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[to_dst]);
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0, base_array_layer: 0, layer_count: 1 })
+            .image_extent(vk::Extent3D { width: sw, height: sh, depth: 1 });
+        self.device.cmd_copy_buffer_to_image(cb, self.scene_staging, img,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
+        let to_read = vk::ImageMemoryBarrier::default()
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .image(img).subresource_range(rng)
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ);
+        self.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[], &[], &[to_read]);
+        if depth_valid {
+            let n = self.depth_cap as u64;
+            self.device.cmd_copy_buffer(cb, self.depth_staging, self.depth_buf,
+                &[vk::BufferCopy::default().size(n)]);
+            let db = vk::BufferMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(self.depth_buf).size(n);
+            self.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[], &[db], &[]);
+        }
+    }
+
+    /// 在已开始的帧里记录一个通道，并在前后各打一个时间戳。
+    unsafe fn frame_pass(&mut self, pass: u32, w: usize, h: usize, time: f32) -> Result<(), String> {
+        if !self.frame_open { return Err("frame not open".into()); }
+        if pass as usize >= self.pipelines.len() {
+            return Err(format!("pass {} out of range ({})", pass, self.pipelines.len()));
+        }
+        let q = self.frame_passes * 2;
+        if q as usize + 1 >= self.pass_us.len() { return Err("too many passes in one frame".into()); }
+        let cb = self.cb;
+        self.device.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, self.query_pool, q);
+        self.record_dispatch(pass, w, h, time)?;
+        self.device.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.query_pool, q + 1);
+        self.frame_passes += 1;
+        Ok(())
+    }
+
+    /// 绑定管线、描述符与推送常量并分发。
+    unsafe fn record_dispatch(&mut self, pass: u32, w: usize, h: usize, time: f32) -> Result<(), String> {
+        let pipeline = match self.pipelines.get(pass as usize) { Some(p) => *p, None => return Err("bad pass".into()) };
+        let mut pc = [0u32; 8];
+        pc[0] = w as u32; pc[1] = h as u32; pc[4] = time.to_bits();
+        pc[5] = if self.depth_valid { 1 } else { 0 };
+        let pcbytes: &[u8] = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 32);
+        let gx = (w as u32 + 7) / 8;
+        let gy = (h as u32 + 7) / 8;
+        let sets = [self.desc_set];
+        let cb = self.cb;
+        self.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+        self.device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, self.pipe_layout, 0, &sets, &[]);
+        self.device.cmd_push_constants(cb, self.pipe_layout, vk::ShaderStageFlags::COMPUTE, 0, pcbytes);
+        self.device.cmd_dispatch(cb, gx, gy, 1);
+        Ok(())
+    }
+
+    /// 结束一帧：拷贝输出到读回缓冲，提交一次，并把上一帧的计时读出来。
+    unsafe fn frame_end(&mut self, w: usize, h: usize, out: &mut [u8]) -> Result<(), String> {
+        if !self.frame_open { return Err("frame not open".into()); }
+        let n = w * h;
+        self.ensure_out(n)?;
+        let cb = self.cb;
+        let b = vk::BufferMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(self.out_buf).size((n * 16) as u64);
+        self.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[b], &[]);
+        let dst = if self.flip == 0 { self.read_buf } else { self.read_buf_b };
+        self.device.cmd_copy_buffer(cb, self.out_buf, dst,
+            &[vk::BufferCopy::default().size((n * 16) as u64)]);
+        let slot = self.flip;
+        self.end_frame_cb(cb, slot)?;
+        self.flip = 1 - self.flip;
+        self.pending[slot] = true;
+        self.pending_passes[slot] = self.frame_passes;
+        self.last_n = n;
+        self.frame_open = false;
+        self.last_dispatch_us = 0;
+        self.last_readback_us = 0;
+        self.collect_previous(out, n);
+        Ok(())
+    }
+
 
     /// 一次性提交并等待：仅用于上传等罕见操作，不在每帧路径上。
     unsafe fn submit_now<F: FnOnce(vk::CommandBuffer)>(&self, f: F) -> Result<(), String> {
@@ -479,177 +680,13 @@ impl Gpu {
                      sw: u32, sh: u32, scene: &[u8],
                      depth: Option<&[f32]>, dw: u32, dh: u32,
                      out: &mut [u8]) -> Result<(), String> {
-        self.ensure_scene(sw, sh)?;
-        let depth_len = depth.map(|d| d.len()).unwrap_or(0);
-        let depth_valid = depth_len > 0 && dw > 0 && dh > 0;
-        if depth_valid { self.ensure_depth(depth_len)?; }
-        let sptr = self.device.map_memory(self.scene_staging_mem, 0, (sw as u64) * (sh as u64) * 4,
-            vk::MemoryMapFlags::empty()).map_err(|e| format!("map scene {:?}", e))?;
-        std::ptr::copy_nonoverlapping(scene.as_ptr(), sptr as *mut u8, (sw as u64 * sh as u64 * 4) as usize);
-        self.device.unmap_memory(self.scene_staging_mem);
-        if depth_valid {
-            let d = depth.unwrap();
-            let dptr = self.device.map_memory(self.depth_staging_mem, 0, (depth_len * 4) as u64,
-                vk::MemoryMapFlags::empty()).map_err(|e| format!("map depth {:?}", e))?;
-            std::ptr::copy_nonoverlapping(d.as_ptr() as *const u8, dptr as *mut u8, depth_len * 4);
-            self.device.unmap_memory(self.depth_staging_mem);
+        // 单通道便捷路径：等价于 beginFrame + framePass + endFrame
+        self.frame_begin(sw, sh, scene, depth, dw, dh)?;
+        if let Err(e) = self.frame_pass(pass, w, h, time) {
+            self.frame_open = false;
+            return Err(e);
         }
-        let img = self.scene_img;
-        let depth_bytes = (depth_len * 4) as u64;
-        let t0 = std::time::Instant::now();
-        let cb0 = self.begin_frame_cb()?;
-        {
-            let cb = cb0;
-            let rng = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR,
-                base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
-            let to_dst = vk::ImageMemoryBarrier::default()
-                .old_layout(vk::ImageLayout::UNDEFINED).new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .image(img).subresource_range(rng)
-                .src_access_mask(vk::AccessFlags::empty()).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
-            self.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[to_dst]);
-            let region = vk::BufferImageCopy::default().image_subresource(vk::ImageSubresourceLayers {
-                aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
-                .image_extent(vk::Extent3D { width: sw, height: sh, depth: 1 });
-            self.device.cmd_copy_buffer_to_image(cb, self.scene_staging, img,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
-            let to_shader = vk::ImageMemoryBarrier::default()
-                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL).new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                .image(img).subresource_range(rng)
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ);
-            self.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[], &[], &[to_shader]);
-            if depth_valid {
-                self.device.cmd_copy_buffer(cb, self.depth_staging, self.depth_buf,
-                    &[vk::BufferCopy::default().size(depth_bytes)]);
-                let depth_barrier = vk::BufferMemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .buffer(self.depth_buf).size(depth_bytes);
-                self.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[], &[depth_barrier], &[]);
-            }
-        }
-        let n = w * h;
-        if self.cap < n {
-            if self.out_buf != vk::Buffer::null() { self.device.destroy_buffer(self.out_buf, None); }
-            if self.out_mem != vk::DeviceMemory::null() { self.device.free_memory(self.out_mem, None); }
-            if self.read_buf != vk::Buffer::null() { self.device.destroy_buffer(self.read_buf, None); self.destroyed += 1; }
-            if self.read_mem != vk::DeviceMemory::null() { self.device.free_memory(self.read_mem, None); self.destroyed += 1; }
-            if self.read_buf_b != vk::Buffer::null() { self.device.destroy_buffer(self.read_buf_b, None); self.destroyed += 1; }
-            if self.read_mem_b != vk::DeviceMemory::null() { self.device.free_memory(self.read_mem_b, None); self.destroyed += 1; }
-            if self.out_buf != vk::Buffer::null() { self.destroyed += 2; }
-            let (ob, om) = self.buffer((n * 16) as u64,
-                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
-            let (rb, rm) = self.buffer((n * 16) as u64,
-                vk::BufferUsageFlags::TRANSFER_DST, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)?;
-            // 双套读回缓冲：本帧写一组，上一帧的结果从另一组取，实现延迟读回
-            let (rb2, rm2) = self.buffer((n * 16) as u64,
-                vk::BufferUsageFlags::TRANSFER_DST, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)?;
-            self.out_buf = ob; self.out_mem = om; self.read_buf = rb; self.read_mem = rm;
-            self.read_buf_b = rb2; self.read_mem_b = rm2;
-            self.cap = n;
-            self.pending = [false; 2];
-        }
-        // 绑定了外部资源时，改写 binding 0 / binding 3 的指向
-        let b0 = if self.bound0 != 0 {
-            self.resources.get(&self.bound0).map(|(b, _, sz)| (*b, *sz))
-        } else { None };
-        let b3 = if self.bound3 != 0 {
-            self.resources.get(&self.bound3).map(|(b, _, sz)| (*b, *sz))
-        } else { None };
-        let mut writes: Vec<vk::WriteDescriptorSet> = Vec::new();
-        let b0_info = [vk::DescriptorBufferInfo::default()
-            .buffer(b0.map(|x| x.0).unwrap_or(self.out_buf))
-            .range(b0.map(|x| x.1).unwrap_or((n * 16) as u64))];
-        let b3_info = [vk::DescriptorBufferInfo::default()
-            .buffer(b3.unwrap().0)
-            .range(b3.unwrap().1)];
-        writes.push(vk::WriteDescriptorSet::default()
-            .dst_set(self.desc_set).dst_binding(0)
-            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-            .buffer_info(&b0_info));
-        if b3.is_some() {
-            writes.push(vk::WriteDescriptorSet::default()
-                .dst_set(self.desc_set).dst_binding(3)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&b3_info));
-        }
-        let mut as_info = vk::WriteDescriptorSetAccelerationStructureKHR::default();
-        if self.bound_accel != 0 {
-            if let Some((accel, _, _, _)) = self.accels.get(&self.bound_accel) {
-                as_info = as_info.acceleration_structures(std::slice::from_ref(accel));
-                writes.push(vk::WriteDescriptorSet::default()
-                    .dst_set(self.desc_set).dst_binding(2)
-                    .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
-                    .push_next(&mut as_info));
-            }
-        }
-        self.device.update_descriptor_sets(&writes, &[]);
-        let info = [vk::DescriptorBufferInfo::default().buffer(self.out_buf).range((n * 16) as u64)];
-        let tex_view = if self.bound_tex != 0 {
-            self.textures.get(&self.bound_tex).map(|t| t.1).unwrap_or(self.scene_view)
-        } else { self.scene_view };
-        let image_info = [vk::DescriptorImageInfo::default().image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            .image_view(tex_view).sampler(self.scene_sampler)];
-        let depth_buffer = if depth_valid { self.depth_buf } else { self.dummy_depth };
-        let depth_range = if depth_valid { (depth_len * 4) as u64 } else { 4 };
-        let depth_info = [vk::DescriptorBufferInfo::default().buffer(depth_buffer).range(depth_range)];
-        self.device.update_descriptor_sets(&[
-            vk::WriteDescriptorSet::default().dst_set(self.desc_set)
-                .dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&info).descriptor_count(1),
-            vk::WriteDescriptorSet::default().dst_set(self.desc_set)
-                .dst_binding(1).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&image_info).descriptor_count(1),
-            vk::WriteDescriptorSet::default().dst_set(self.desc_set)
-                .dst_binding(3).descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&depth_info).descriptor_count(1),
-        ], &[]);
-        let mut pc = [0u32; 8];
-        pc[0] = w as u32; pc[1] = h as u32; pc[2] = 0; pc[3] = 0;
-        pc[4] = time.to_bits();
-        pc[5] = if depth_valid { 1 } else { 0 };
-        pc[6] = if depth_valid { dw } else { 0 };
-        pc[7] = if depth_valid { dh } else { 0 };
-        let pcbytes: &[u8] = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 32);
-        let gx = (w as u32 + 7) / 8;
-        let gy = (h as u32 + 7) / 8;
-        let sets = [self.desc_set];
-        let pipeline = match self.pipelines.get(pass as usize) {
-            Some(p) => *p,
-            None => return Err(format!("pass {} out of range ({} registered)", pass, self.pipelines.len())),
-        };
-        {
-            let cb = cb0;
-            self.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
-            self.device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, self.pipe_layout, 0, &sets, &[]);
-            self.device.cmd_push_constants(cb, self.pipe_layout, vk::ShaderStageFlags::COMPUTE, 0, pcbytes);
-            self.device.cmd_dispatch(cb, gx, gy, 1);
-            let b = vk::BufferMemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .buffer(self.out_buf).size((n * 16) as u64);
-            self.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[b], &[]);
-            let dst = if self.flip == 0 { self.read_buf } else { self.read_buf_b };
-            self.device.cmd_copy_buffer(cb, self.out_buf, dst,
-                &[vk::BufferCopy::default().size((n * 16) as u64)]);
-        }
-        let t1 = std::time::Instant::now();
-        let slot = self.flip;
-        self.end_frame_cb(cb0, slot)?;
-        self.flip = 1 - self.flip;
-        self.pending[slot] = true;
-        self.last_n = n;
-        // 本帧只提交，不等待；输出由上一帧的结果填充（后处理允许一帧延迟）。
-        let t2 = std::time::Instant::now();
-        self.last_dispatch_us = (t1.duration_since(t0).as_micros()
-            .min(u32::MAX as u128)) as u32;
-        self.last_readback_us = (t2.duration_since(t1).as_micros()
-            .min(u32::MAX as u128)) as u32;
-        self.collect_previous(out, n);
-        Ok(())
+        self.frame_end(w, h, out)
     }
 }
 
@@ -728,6 +765,87 @@ pub extern "system" fn Java_actrt_NativeBridge_init(_env: *mut c_void, _this: *m
         Ok(g) => { let mut h = GPU.lock().unwrap(); h.0 = Some(g); 0 }
         Err(e) => { log(&format!("init failed: {}", e)); 1 }
     }
+}
+
+/// 开始一帧：上传场景与深度，打开命令缓冲。
+#[no_mangle]
+pub extern "system" fn Java_actrt_NativeBridge_beginFrame(
+    env: *mut c_void, _this: *mut c_void, sw: i32, sh: i32,
+    scene_obj: *mut c_void, depth_obj: *mut c_void, dw: i32, dh: i32,
+) -> i32 {
+    if sw <= 0 || sh <= 0 { return 2; }
+    let scene = unsafe { direct_addr(env, scene_obj) };
+    if scene.is_null() { return 3; }
+    let scene_buf = unsafe { std::slice::from_raw_parts(scene as *const u8, (sw * sh * 4) as usize) };
+    let depth = if dw > 0 && dh > 0 && !depth_obj.is_null() {
+        let d = unsafe { direct_addr(env, depth_obj) };
+        if d.is_null() { None } else {
+            Some(unsafe { std::slice::from_raw_parts(d as *const f32, (dw * dh) as usize) })
+        }
+    } else { None };
+    let mut g = GPU.lock().unwrap();
+    match g.0.as_mut() {
+        Some(gpu) => match unsafe { gpu.frame_begin(sw as u32, sh as u32, scene_buf,
+                depth, dw.max(0) as u32, dh.max(0) as u32) } {
+            Ok(()) => 0,
+            Err(e) => { log(&format!("beginFrame failed: {}", e)); 4 }
+        },
+        None => 5,
+    }
+}
+
+/// 在已开始的帧里记录一个通道。
+#[no_mangle]
+pub extern "system" fn Java_actrt_NativeBridge_framePass(
+    _env: *mut c_void, _this: *mut c_void, pass: i32, w: i32, h: i32, time: f32,
+) -> i32 {
+    if w <= 0 || h <= 0 { return 2; }
+    let mut g = GPU.lock().unwrap();
+    match g.0.as_mut() {
+        Some(gpu) => match unsafe { gpu.frame_pass(pass.max(0) as u32, w as usize, h as usize, time) } {
+            Ok(()) => 0,
+            Err(e) => { log(&format!("framePass failed: {}", e)); 4 }
+        },
+        None => 5,
+    }
+}
+
+/// 结束一帧：提交一次并延迟读回。
+#[no_mangle]
+pub extern "system" fn Java_actrt_NativeBridge_endFrame(
+    env: *mut c_void, _this: *mut c_void, w: i32, h: i32, out_obj: *mut c_void,
+) -> i32 {
+    if w <= 0 || h <= 0 { return 2; }
+    let out = unsafe { direct_addr(env, out_obj) };
+    if out.is_null() { return 3; }
+    let n = (w as usize) * (h as usize);
+    let bytes = { let g = GPU.lock().unwrap();
+        match g.0.as_ref() { Some(gpu) if gpu.out_format == 1 => n * 16, _ => n * 4 } };
+    let buf = unsafe { std::slice::from_raw_parts_mut(out as *mut u8, bytes) };
+    let mut g = GPU.lock().unwrap();
+    match g.0.as_mut() {
+        Some(gpu) => match unsafe { gpu.frame_end(w as usize, h as usize, buf) } {
+            Ok(()) => 0,
+            Err(e) => { log(&format!("endFrame failed: {}", e)); 4 }
+        },
+        None => 5,
+    }
+}
+
+/// 上一帧各通道的 GPU 微秒，写入调用方缓冲（u32 数组）。返回写入数量。
+#[no_mangle]
+pub extern "system" fn Java_actrt_NativeBridge_passTimings(
+    env: *mut c_void, _this: *mut c_void, out_obj: *mut c_void, count: i32,
+) -> i32 {
+    if count <= 0 || out_obj.is_null() { return 0; }
+    let out = unsafe { direct_addr(env, out_obj) };
+    if out.is_null() { return 0; }
+    let g = GPU.lock().unwrap();
+    let us = match g.0.as_ref() { Some(gpu) => &gpu.pass_us, None => return 0 };
+    let n = (count as usize).min(us.len());
+    let dst = unsafe { std::slice::from_raw_parts_mut(out as *mut u32, n) };
+    dst.copy_from_slice(&us[..n]);
+    n as i32
 }
 
 #[no_mangle]

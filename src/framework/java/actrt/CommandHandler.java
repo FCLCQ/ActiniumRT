@@ -75,6 +75,19 @@ public final class CommandHandler extends CommandBase {
                 t.append(" tlas=").append(NativeBridge.buildTlas(9202, 9002, 1));
                 t.append(" bindAs=").append(NativeBridge.bindAccel(9202));
             }
+            // 帧记录 API：同一帧内记录两个通道，只提交一次，再读回 GPU 计时
+            int fw = 8, fh = 8;
+            ByteBuffer scene = ByteBuffer.allocateDirect(fw * fh * 4);
+            ByteBuffer outBuf = ByteBuffer.allocateDirect(fw * fh * 4);
+            ByteBuffer timings = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.nativeOrder());
+            int b = NativeBridge.beginFrame(fw, fh, scene, null, 0, 0);
+            int r1 = NativeBridge.framePass(0, fw, fh, 0.0f);
+            int r2 = NativeBridge.framePass(1, fw, fh, 0.0f);
+            int e = NativeBridge.endFrame(fw, fh, outBuf);
+            int n = NativeBridge.passTimings(timings, 8);
+            t.append(" frame=").append(b).append('/').append(r1).append('/')
+             .append(r2).append('/').append(e)
+             .append(" gpuUs=").append(n > 0 ? timings.getInt(0) : -1);
             NativeBridge.bindBuffer(0, 0);
             NativeBridge.bindTexture(0);
             NativeBridge.bindAccel(0);
