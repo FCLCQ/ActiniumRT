@@ -1,45 +1,103 @@
 #version 460 core
+// 框架示例效果：分级调色 + 场景深度引导的大气与暗角。
+//
+// 这不是为了在游戏里好看，而是给"使用本框架的后处理管线"提供一个完整样板：
+// 覆盖了取色、深度无级放大（bilateral upsample）、距离雾、色调映射与暗角，
+// 每一步都可以单独关掉，方便对照组调试。改用例时保留 bindings 与推送常量布局，
+// scripts/check-shader-layout.py 会据此检查契约。
+
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(binding = 0) buffer OutBuf { vec4 outColor[]; } o;
-layout(binding = 1) uniform sampler2D scene;   // downsampled frame colour from Java
-layout(binding = 3) readonly buffer DepthBuf { float depth[]; } db; // scene depth from Java
+layout(binding = 1) uniform sampler2D scene;                        // 低分辨率场景色
+layout(binding = 3) readonly buffer DepthBuf { float depth[]; } db; // 场景窗口深度
 layout(push_constant) uniform PC {
-    ivec4 size;
-    float time;
-    int depthValid;
+    ivec4 size;      // 输出分辨率
+    float time;      // 秒，用于轻微的时间变化
+    int depthValid;  // 0 表示本帧没有深度
     int depthW;
     int depthH;
     int pad;
 } pc;
 
-// Window-space scene depth at an effect pixel (same bottom-left grid as the output).
-// Returns the far value 1.0 when no real depth was captured this frame.
+// ---- 参数（编译期常量，改动后需重新编译 spv） ----
+const float EXPOSURE      = 1.05;
+const float SATURATION    = 1.04;
+const float FOG_NEAR      = 0.55;   // 归一化深度
+const float FOG_FAR       = 1.0;
+const float FOG_DENSITY   = 0.22;
+const float VIGNETTE      = 0.35;
+const float DEPTH_SHARP   = 24.0;   // 双边上采样对深度差的敏感度
+
 float sceneDepth(ivec2 p) {
     if (pc.depthValid == 0 || pc.depthW <= 0 || pc.depthH <= 0) return 1.0;
     ivec2 q = clamp(p, ivec2(0), ivec2(pc.depthW, pc.depthH) - ivec2(1));
     return db.depth[q.y * pc.depthW + q.x];
 }
 
-// Example post-processing effect: desaturate + warm tint + vignette.
-// Replace the body with your own grade and keep the bindings.
+// 归一到 [0,1] 的观察深度：窗口深度 → 粗略线性化再除以远端。
+// 只用于视觉效果，不要求与 CPU 侧数值一致。
+float linearDepth(float d) {
+    return 1.0 - d;               // 窗口深度反比于线性距离，取反即"越远越大"
+}
+
+vec3 tonemapACES(vec3 x) {
+    // Narkowicz 近似，成本低，高光不收死
+    const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+// 低分辨率颜色的深度引导上采样：只采深度相近的邻居，避免边缘溢出。
+vec3 upsampleColor(vec2 uv, float centerDepth) {
+    vec2 texSize = vec2(textureSize(scene, 0));
+    vec2 base = uv * texSize - 0.5;
+    vec2 f = fract(base);
+    ivec2 i0 = ivec2(floor(base));
+
+    vec3 sum = vec3(0.0);
+    float wsum = 0.0;
+    for (int j = 0; j < 2; ++j) {
+        for (int i = 0; i < 2; ++i) {
+            ivec2 q = clamp(i0 + ivec2(i, j), ivec2(0), ivec2(texSize) - 1);
+            vec2 quv = (vec2(q) + 0.5) / texSize;
+            float wGeo = (i == 0 ? 1.0 - f.x : f.x) * (j == 0 ? 1.0 - f.y : f.y);
+            float dq = linearDepth(sceneDepth(q * (pc.size.xy / ivec2(texSize))));
+            float wDepth = exp(-abs(dq - centerDepth) * DEPTH_SHARP);
+            float w = max(wGeo, 1e-4) * wDepth;
+            sum += texture(scene, quv).rgb * w;
+            wsum += w;
+        }
+    }
+    return wsum > 1e-5 ? sum / wsum : texture(scene, uv).rgb;
+}
+
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= pc.size.x || p.y >= pc.size.y) return;
 
     vec2 uv = (vec2(p) + 0.5) / vec2(pc.size.xy);
-    vec3 c = texture(scene, uv).rgb;
+    float d = linearDepth(sceneDepth(p));
 
+    // 1) 取色（深度引导上采样）
+    vec3 c = upsampleColor(uv, d);
+
+    // 2) 曝光与饱和度
+    c *= EXPOSURE;
     float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
-    c = mix(c, vec3(l), 0.45);                       // desaturate
-    c = mix(c, c * vec3(1.06, 1.0, 0.92), 0.35);     // warm tint
-    vec2 d = uv - 0.5;
-    float v = smoothstep(0.85, 0.35, length(d));     // vignette
-    c *= mix(0.55, 1.0, v);
+    c = mix(vec3(l), c, SATURATION);
 
-    // 0.5.0 real depth input: a barely visible depth cue (distant geometry a touch darker).
-    float depthCue = pc.depthValid != 0 ? sceneDepth(p) : 0.0;
-    c *= 1.0 - 0.04 * depthCue;
+    // 3) 距离雾：远处轻微提亮并偏冷，模拟空气透视
+    float fog = smoothstep(FOG_NEAR, FOG_FAR, d) * FOG_DENSITY;
+    c = mix(c, mix(c, vec3(0.62, 0.70, 0.82), 0.55), fog);
+
+    // 4) 色调映射，压高光
+    c = tonemapACES(c);
+
+    // 5) 暗角（按屏幕长宽比校正，避免手机竖屏时变成椭圆）
+    vec2 ndc = uv * 2.0 - 1.0;
+    ndc.x *= float(pc.size.x) / float(max(pc.size.y, 1));
+    float vig = smoothstep(1.35, 0.35, length(ndc));
+    c *= mix(1.0 - VIGNETTE, 1.0, vig);
 
     o.outColor[p.y * pc.size.x + p.x] = vec4(c, 1.0);
 }
