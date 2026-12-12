@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["rt", "fx"]
+members = [ "fx"]
 
 # Both crates are shipped inside the same mod jar:
 #   rt -> libactrt.so (ray-query body)

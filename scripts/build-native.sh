@@ -27,25 +27,21 @@ if ! test -d "$(rustc --print target-libdir --target "$TARGET" 2>/dev/null)"; th
 fi
 
 cd "$ROOT/native"
-for f in rt/shaders/*.comp fx/shaders/*.comp; do
+for f in fx/shaders/*.comp; do
   glslangValidator -V --target-env vulkan1.2 -o "${f%.comp}.spv" "$f"
 done
 
 cargo build --release --target "$TARGET"
 
-# cargo 的产物名固定为 libactrt.so / libactrt.dylib / actrt.dll，这里改成 Java 侧
-# System.mapLibraryName("actrt") 期望的名字。
-# 产物名：Unix 为 libactrt.so，Windows 的 cdylib 是 actrt.dll（没有 lib 前缀）。
+# 产物名：Unix 为 libactfx.so，Windows 的 cdylib 是 actfx.dll（没有 lib 前缀）。
 if [ "$LIB_SUFFIX" = "dll" ]; then
-    RT_SRC="actrt.dll"; FX_SRC="actfx.dll"
-    RT_NAME="actrt.dll"; FX_NAME="actfx.dll"
+    FX_SRC="actfx.dll"
+    FX_NAME="actfx.dll"
 else
-    RT_SRC="libactrt.so"; FX_SRC="libactfx.so"
-    RT_NAME="libactrt.so"; FX_NAME="libactfx.so"
+    FX_SRC="libactfx.so"
+    FX_NAME="libactfx.so"
 fi
 OUT="$ROOT/src/main/resources/assets"
-mkdir -p "$OUT/actrt/native/$ABI" "$OUT/actfx/native/$ABI"
-cp "target/$TARGET/release/$RT_SRC" "$OUT/actrt/native/$ABI/$RT_NAME"
+mkdir -p "$OUT/actfx/native/$ABI"
 cp "target/$TARGET/release/$FX_SRC" "$OUT/actfx/native/$ABI/$FX_NAME"
-echo "done: $OUT/actrt/native/$ABI/$RT_NAME"
 echo "done: $OUT/actfx/native/$ABI/$FX_NAME"

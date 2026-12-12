@@ -5,7 +5,7 @@
 | 面 | 位置 | 等级 | 说明 |
 |---|---|---|---|
 | 框架 | `src/framework/java/fw/`、`native/fx/` | **P0，最高** | 可复用的 Vulkan 计算基础设施，长期资产 |
-| 光追本体 | `src/main/java/com/example/actrt/`、`native/rt/` | P1 | 框架的第一个消费者，也是当前唯一的验证场景 |
+| 效果实现 | 待重写，将并入 `src/framework/java/actrt/` 与 `native/fx/` | P1 | 框架的使用者 |
 
 判断依据：本体的价值绑在 Minecraft 1.12.2 这一个版本上，框架的价值与游戏版本无关，可迁移到任何
 需要"JNI + Vulkan compute + 结果合成"的场合。因此框架的接口、文档与回归测试优先于本体功能。
@@ -75,7 +75,7 @@
 
 框架的每次改动必须同时满足：
 
-1. `cargo check --workspace`（host 与三个目标）；
+1. `cargo check --workspace`；
 2. `./scripts/build-mod.sh` 通过；
 3. `python3 scripts/check-jni.py` 输出 `JNI boundary intact.`；
 4. 在真实设备上执行一次 `/actrt fw`，`initRc=0` 且 `passes` 与内置 shader 数量一致。

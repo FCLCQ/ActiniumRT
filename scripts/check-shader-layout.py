@@ -15,8 +15,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SHADERS = [ROOT / 'native/rt/shaders/shadow.comp', ROOT / 'native/fx/shaders/effect.comp']
-RT_RS = ROOT / 'native/rt/src/rt.rs'
+SHADERS = [ROOT / 'native/fx/shaders/effect.comp']
 FX_RS = ROOT / 'native/fx/src/lib.rs'
 
 BINDING_RE = re.compile(r'layout\s*\(\s*binding\s*=\s*(\d+)\s*\)')
@@ -66,32 +65,6 @@ def push_constant_size(path):
 
 def main():
     failed = False
-
-    rt_shader = ROOT / 'native/rt/shaders/shadow.comp'
-    shader = shader_bindings(rt_shader)
-    rust = rust_bindings(RT_RS)
-    if shader != rust:
-        failed = True
-        print('rt: binding 不一致')
-        print('  shader:', shader)
-        print('  rt.rs :', rust)
-        only_shader = sorted(set(shader) - set(rust))
-        only_rust = sorted(set(rust) - set(shader))
-        if only_shader:
-            print('  只在 shader 里声明:', only_shader)
-        if only_rust:
-            print('  只在 rt.rs 里声明:', only_rust)
-    else:
-        print(f'rt: binding 一致（0..{max(shader)}，共 {len(shader)} 个）')
-
-    pc = push_constant_size(rt_shader)
-    declared = [int(x) for x in PUSH_SIZE_RE.findall(RT_RS.read_text(encoding='utf-8'))]
-    if pc is not None and declared:
-        if pc not in declared:
-            failed = True
-            print(f'rt: 推送常量大小不一致 shader={pc} rt.rs={declared}')
-        else:
-            print(f'rt: 推送常量大小一致（{pc} 字节）')
 
     fx_shader = ROOT / 'native/fx/shaders/effect.comp'
     if fx_shader.is_file():

@@ -27,14 +27,13 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq glslang-tools
-          for f in native/rt/shaders/shadow.comp native/fx/shaders/*.comp; do
+          for f in native/fx/shaders/*.comp; do
             glslangValidator -V --target-env vulkan1.3 -o "/tmp/$(basename "${f%.comp}").spv" "$f"
           done
       - name: 内置原生库是 aarch64 ELF
         run: |
           python3 - <<'PY'
           paths = [
-              'src/main/resources/assets/actrt/native/arm64-v8a/libactrt.so',
               'src/main/resources/assets/actfx/native/arm64-v8a/libactfx.so',
           ]
           for p in paths:
@@ -42,7 +41,7 @@ jobs:
               assert data[:4] == b'\x7fELF', p + ' 不是 ELF 文件'
               assert data[4] == 2, p + ' 不是 64 位'
               assert int.from_bytes(data[18:20], 'little') == 183, p + ' 不是 aarch64'
-          print('ok: 两个库都是 aarch64 ELF')
+          print('ok: 框架库是 aarch64 ELF')
           PY
       - name: JNI 符号边界（仅提示）
         # 这里比对的是仓库里已提交的 .so；当 Java 侧新增了 native 方法而 CI 还没回写时，
@@ -91,12 +90,10 @@ jobs:
           import json, sys, zipfile
           z = zipfile.ZipFile(sys.argv[1])
           names = set(z.namelist())
-          for need in ('assets/actrt/native/arm64-v8a/libactrt.so',
-                       'assets/actfx/native/arm64-v8a/libactfx.so',
-                       'assets/actrt/compat/actrt-compat.zip',
+          for need in ('assets/actfx/native/arm64-v8a/libactfx.so',
                        'mcmod.info',
-                       'com/example/actrt/ActiniumRt.class',
-                       'fw/FrameworkMod.class'):
+                       'actrt/ActiniumRt.class',
+                       'actrt/NativeBridge.class'):
               assert need in names, '缺少 ' + need
           info = json.loads(z.read('mcmod.info'))['modList'][0]
           assert info['modid'] == 'actrt', info
@@ -108,7 +105,7 @@ jobs:
           set -euo pipefail
           jar=$(ls build/libs/*.jar | grep -v -- '-dev\.jar$')
           gradle=$(sed -n "s/^version = '\([0-9.]*\)'.*/\1/p" build.gradle)
-          java=$(sed -n 's/.*VERSION = "\([0-9.]*\)".*/\1/p' src/main/java/com/example/actrt/ActiniumRt.java)
+          java=$(sed -n 's/.*version = "\([0-9.]*\)".*/\1/p' src/framework/java/actrt/ActiniumRt.java | head -1)
           meta=$(python3 -c "import json,sys,zipfile; print(json.loads(zipfile.ZipFile(sys.argv[1]).read('mcmod.info'))['modList'][0]['version'])" "$jar")
           echo "gradle=$gradle java=$java mcmod.info=$meta"
           test "$gradle" = "$java"
@@ -116,7 +113,7 @@ jobs:
       - name: 上传 jar
         uses: actions/upload-artifact@v4
         with:
-          name: actrt-jar
+          name: ActiniumRT-jar
           path: |
             build/libs/*.jar
             !build/libs/*-dev.jar
@@ -166,21 +163,21 @@ jobs:
               d = open(p, 'rb').read(0x40)
               assert d[:2] == b'MZ', p + ' 不是 PE 文件'
           base = pathlib.Path('src/main/resources/assets')
-          elf_ok(base/'actrt/native/arm64-v8a/libactrt.so', 183)
-          elf_ok(base/'actrt/native/linux-x86_64/libactrt.so', 62)
-          pe_ok(base/'actrt/native/windows-x86_64/actrt.dll')
-          print('ok: 3 个平台的产物都在')
+          elf_ok(base/'actfx/native/arm64-v8a/libactfx.so', 183)
+          elf_ok(base/'actfx/native/linux-x86_64/libactfx.so', 62)
+          pe_ok(base/'actfx/native/windows-x86_64/actfx.dll')
+          print('ok: 3 个平台的框架产物都在')
           PY
           python3 scripts/check-jni.py
       - name: 回写原生库（仅当与提交版本不同）
         run: |
           set -euo pipefail
-          if git diff --quiet -- src/main/resources/assets native/rt/shaders native/fx/shaders; then
+          if git diff --quiet -- src/main/resources/assets native/fx/shaders; then
             echo "产物与提交一致，无需回写"
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add src/main/resources/assets native/rt/shaders native/fx/shaders
+          git add src/main/resources/assets native/fx/shaders
           git commit -m "chore(native): 更新 CI 构建的原生库（android arm64 / linux x64 / windows x64）"
           git push

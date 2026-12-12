@@ -5,7 +5,7 @@
       "name": "${name}",
       "version": "${version}",
       "mcversion": "${mcversion}",
-      "description": "Minecraft 1.12.2（Outlands/Actinium）的硬件光追阴影与 RTAO，基于 Vulkan ray_query。",
+      "description": "Minecraft 1.12.2 的 Vulkan compute 效果框架：设备与加速结构管理、多通道后处理、资源上传与自检。效果实现建立在其之上。",
       "authorList": [
         "ActiniumRT contributors"
       ],

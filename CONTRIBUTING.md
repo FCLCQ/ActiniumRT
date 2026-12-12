@@ -1,6 +1,6 @@
 # 贡献指南
 
-这个仓库不要求会 Rust。Rust 只承担三个文件里的计算内核（`native/rt`、`native/fx`），
+这个仓库不要求会 Rust。Rust 只承担计算内核（`native/fx`），
 Java 侧是 21 个文件、约 4500 行，模组功能、配置、选项页、兼容处理、文档都在那里。
 两条贡献路径互不阻塞。
 
@@ -13,7 +13,7 @@ JAVA_HOME=<jdk25> JAVA8_HOME=<jdk8> ./gradlew build
 python3 scripts/check-jni.py          # 或 ./gradlew checkJniBoundary
 ```
 
-可以改：`src/main/java/com/example/actrt/`（光追本体）、`src/framework/java/fw/`（框架）、
+可以改：`src/framework/java/actrt/`（框架）、
 `src/main/resources/`（兼容包、`mcmod.info`、语言文件）、`docs/`、`scripts/`。
 
 提交前必须满足：
@@ -25,7 +25,7 @@ python3 scripts/check-jni.py          # 或 ./gradlew checkJniBoundary
 
 1. 重命名 `native` 方法。JNI 符号由包名 + 类名 + 方法名拼成，改名会让 `.so` 找不到入口，
    运行到第一帧才抛 `UnsatisfiedLinkError`。
-2. 移动 `com.example.actrt.RtNative`、`fw.NativeBridge` 这两个类或改它们的包名。
+2. 移动 `actrt.NativeBridge` 这两个类或改它们的包名。
 3. 删除或改变 `native` 方法的参数个数与类型顺序。
 
 前两条由 `scripts/check-jni.py` 拦住；第三条需要人工看，改动这类签名时在 PR 里说明。
@@ -57,8 +57,8 @@ PR 只需要过前两个 job，不需要装 Rust 或 NDK。`native-build` 只在
 
 ## 边界规则
 
-1. `fw.*` 不得引用 `com.example.actrt.*`。框架要能被抽走单独使用。
-2. 新增性能热点优先写进 `native/rt`，通过窄接口暴露给 Java；Java 侧保留 Minecraft 对象遍历、
+1. 框架类只依赖 `actrt.*` 与 Minecraft/Forge/LWJGL，不引用其它业务包，保证能被抽走单独使用。
+2. 新增性能热点优先写进 `native/fx`，通过窄接口暴露给 Java；Java 侧保留 Minecraft 对象遍历、
    GL 状态和事件接线。判断标准是这段代码是否需要 Minecraft 的类型：需要就留在 Java。
 3. 合成 jar 里只有一个模组容器（`actrt`）。框架的计算管线通过 `fw.FrameworkMod.install()` 显式启动。
 
@@ -72,6 +72,6 @@ PR 只需要过前两个 job，不需要装 Rust 或 NDK。`native-build` 只在
 ## 代码与文档
 
 - 不引入新的第三方依赖，除非在 PR 里说明体积与许可证。
-- 修复渲染问题的 PR 附上复现场景：光影包、分辨率、渲染距离、相关模组，以及 `/actrt report`
+- 修复渲染问题的 PR 附上复现场景：光影包、分辨率、渲染距离、相关模组，以及 `/actrt fw` 的自检输出
   生成的 `config/actrt-report.json`。
 - 提交信息用 `type(scope): description`，例如 `fix(scene): correct masked plant quads`。
