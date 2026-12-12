@@ -48,12 +48,13 @@ sourceSets.framework.runtimeClasspath += sourceSets.main.runtimeClasspath
 tasks.register('frameworkJar', Jar) {
     group = 'build'
     description = '把框架（fw.* 与 actfx 原生库）打成独立 jar'
-    archiveBaseName = 'actfx'
+    // 交付物统一叫 ActiniumRT；后续的效果实现并入同一个文件。
+    archiveBaseName = 'ActiniumRT'
     archiveVersion = project.version
     destinationDirectory = layout.buildDirectory.dir('libs')
     manifest {
         attributes(
-            'Implementation-Title': 'ActiniumRT Framework',
+            'Implementation-Title': 'ActiniumRT',
             'Implementation-Version': project.version
         )
     }
