@@ -71,6 +71,11 @@ struct Gpu {
     /// 统计：创建/销毁的句柄数，用于泄漏自检。
     created: u32,
     destroyed: u32,
+    /// 设备摘要：init 时生成一次，供 deviceJson() 返回。
+    device_info: String,
+    /// 上一次 render 的 dispatch / 提交后检查耗时（微秒）。
+    last_dispatch_us: u32,
+    last_readback_us: u32,
 }
 
 unsafe fn system_entry() -> Result<ash::Entry, String> {
@@ -106,6 +111,34 @@ impl Gpu {
         let name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy();
         log(&format!("device: {} api={}.{}.{}", name,
             vk::api_version_major(props.api_version), vk::api_version_minor(props.api_version), vk::api_version_patch(props.api_version)));
+        let exts: Vec<String> = instance.enumerate_device_extension_properties(phys)
+            .map(|v| v.iter().map(|e| CStr::from_ptr(e.extension_name.as_ptr())
+                .to_string_lossy().to_string()).collect()).unwrap_or_default();
+        let dev_type = match props.device_type {
+            vk::PhysicalDeviceType::INTEGRATED_GPU => "integrated",
+            vk::PhysicalDeviceType::DISCRETE_GPU => "discrete",
+            vk::PhysicalDeviceType::VIRTUAL_GPU => "virtual",
+            vk::PhysicalDeviceType::CPU => "cpu",
+            _ => "other",
+        };
+        let mut info = format!("device={} vendor=0x{:04x} api={}.{}.{} type={} driver=0x{:08x}",
+            name, props.vendor_id,
+            vk::api_version_major(props.api_version), vk::api_version_minor(props.api_version),
+            vk::api_version_patch(props.api_version), dev_type, props.driver_version);
+        {
+            let mut f2 = vk::PhysicalDeviceFeatures2::default();
+            let mut flags: Vec<&str> = Vec::new();
+            if exts.iter().any(|e| e == "VK_KHR_ray_query") { flags.push("ext.rayQuery"); }
+            if exts.iter().any(|e| e == "VK_KHR_acceleration_structure") { flags.push("ext.accelStructure"); }
+            if exts.iter().any(|e| e == "VK_KHR_buffer_device_address") { flags.push("ext.deviceAddress"); }
+            instance.get_physical_device_features2(phys, &mut f2);
+            if f2.features.shader_storage_buffer_array_dynamic_indexing == vk::TRUE { flags.push("ssboArrays"); }
+            if f2.features.shader_float64 == vk::TRUE { flags.push("f64"); }
+            if exts.iter().any(|e| e == "VK_KHR_ray_query") { flags.push("rayQueryUsable"); }
+            info.push_str(" features="); info.push_str(&flags.join(","));
+        }
+        info.push_str(&format!(" exts={}", exts.len()));
+
         let qprops = instance.get_physical_device_queue_family_properties(phys);
         let qfam = qprops.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE)).unwrap_or(0) as u32;
         let prio = [1.0f32];
@@ -177,6 +210,7 @@ impl Gpu {
                  cb: vk::CommandBuffer::null(), fence: [vk::Fence::null(); 2],
                  read_buf_b: vk::Buffer::null(), read_mem_b: vk::DeviceMemory::null(),
                  flip: 0, pending: [false; 2], last_n: 0, created: 0, destroyed: 0,
+                 device_info: info, last_dispatch_us: 0, last_readback_us: 0,
                  cache };
         // binding 3 必须始终有效：Java 侧没有 depth 时用一个 1 个 float 的零缓冲代替。
         let (db, dm) = gpu.buffer(4, vk::BufferUsageFlags::STORAGE_BUFFER,
@@ -373,6 +407,7 @@ impl Gpu {
         }
         let img = self.scene_img;
         let depth_bytes = (depth_len * 4) as u64;
+        let t0 = std::time::Instant::now();
         let cb0 = self.begin_frame_cb()?;
         {
             let cb = cb0;
@@ -474,12 +509,18 @@ impl Gpu {
             self.device.cmd_copy_buffer(cb, self.out_buf, dst,
                 &[vk::BufferCopy::default().size((n * 16) as u64)]);
         }
+        let t1 = std::time::Instant::now();
         let slot = self.flip;
         self.end_frame_cb(cb0, slot)?;
         self.flip = 1 - self.flip;
         self.pending[slot] = true;
         self.last_n = n;
         // 本帧只提交，不等待；输出由上一帧的结果填充（后处理允许一帧延迟）。
+        let t2 = std::time::Instant::now();
+        self.last_dispatch_us = (t1.duration_since(t0).as_micros()
+            .min(u32::MAX as u128)) as u32;
+        self.last_readback_us = (t2.duration_since(t1).as_micros()
+            .min(u32::MAX as u128)) as u32;
         self.collect_previous(out, n);
         Ok(())
     }
@@ -655,6 +696,43 @@ pub extern "system" fn Java_fw_NativeBridge_clearPasses(_env: *mut c_void, _this
 }
 
 /// 创建与销毁的 Vulkan 句柄差；0 表示没有泄漏。
+/// JNI 函数表中 NewStringUTF 的索引。
+const JNI_NEW_STRING_UTF: usize = 167;
+
+unsafe fn new_string_utf(env: *mut c_void, text: &str) -> *mut c_void {
+    if env.is_null() { return std::ptr::null_mut(); }
+    let table = *(env as *mut *mut *mut c_void);
+    let f: unsafe extern "system" fn(*mut c_void, *const std::os::raw::c_char) -> *mut c_void =
+        std::mem::transmute(*table.add(JNI_NEW_STRING_UTF));
+    let safe: String = text.chars().map(|c| if c == '\0' { ' ' } else { c }).collect();
+    let c = std::ffi::CString::new(safe).unwrap_or_else(|_| std::ffi::CString::new("").unwrap());
+    f(env, c.as_ptr())
+}
+
+/// 设备摘要，init 后可用；未初始化时返回空串。
+#[no_mangle]
+pub extern "system" fn Java_fw_NativeBridge_deviceInfo(
+    env: *mut c_void, _this: *mut c_void,
+) -> *mut c_void {
+    let guard = GPU.lock().unwrap();
+    let s = match guard.0.as_ref() { Some(g) => g.device_info.clone(), None => String::new() };
+    drop(guard);
+    unsafe { new_string_utf(env, &s) }
+}
+
+/// 上一次 render 的耗时：高 32 位 dispatch 微秒，低 32 位提交与检查微秒。
+#[no_mangle]
+pub extern "system" fn Java_fw_NativeBridge_lastTimings(
+    _env: *mut c_void, _this: *mut c_void,
+) -> i64 {
+    let guard = GPU.lock().unwrap();
+    match guard.0.as_ref() {
+        Some(g) => (((g.last_dispatch_us as i64) << 32)
+            | (g.last_readback_us as i64 & 0xFFFF_FFFF)) as i64,
+        None => 0,
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_fw_NativeBridge_liveHandles(
     _env: *mut c_void, _this: *mut c_void,

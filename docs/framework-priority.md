@@ -18,6 +18,20 @@
    `Java_fw_NativeBridge_<方法名>`。`scripts/check-jni.py` 在 CI 里逐次比对，改名会立刻失败。
 2. **原生绑定布局**：compute 管线的描述符与推送常量，见下表。改这里等于改框架的对外 ABI。
 
+| API | 作用 |
+|---|---|---|
+| `init()` / `shutdown()` | 建设备 / 销毁全部 Vulkan 对象 |
+| `registerPass(ByteBuffer spv, int size)` | 注册一个 compute 通道，返回通道号 |
+| `clearPasses()` | 清空注册表并销毁对应管线与模块 |
+| `render(pass, w, h, time, sceneW, sceneH, scene, depth, depthW, depthH, out)` | 跑一帧，结果写入 `out` |
+| `passCount()` | 通道数量 |
+| `liveHandles()` | 创建与销毁的 Vulkan 句柄差，泄漏自检 |
+| `deviceInfo()` | 设备名、厂商、API 版本、类型、驱动版本、特性 |
+| `lastTimings()` | 高 32 位 dispatch 微秒，低 32 位提交与检查微秒 |
+
+`render()` 只提交一次、只等一个 fence；结果延迟一帧交付（帧首用 `vkGetFenceStatus`
+非阻塞检查上一帧），后处理允许这种延迟，因此没有画质代价。
+
 | binding | 用途 |
 |---|---|
 | 0 | 输出存储缓冲区（每像素 `vec4`，16 字节） |

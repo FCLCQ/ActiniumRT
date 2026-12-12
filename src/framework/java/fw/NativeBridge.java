@@ -59,6 +59,18 @@ public final class NativeBridge {
     /** 原生库中已注册的通道数量（未初始化时为 0）。 */
     public static native int passCount();
 
+    /** 设备摘要：设备名、厂商、API 版本、类型、驱动版本、特性与扩展计数。 */
+    public static native String deviceInfo();
+
+    /** 上一次 render 的耗时：高 32 位 dispatch 微秒，低 32 位提交与检查微秒。 */
+    public static native long lastTimings();
+
+    /** dispatch 微秒（从 lastTimings 解包）。 */
+    public static long dispatchMicros(long t) { return (t >>> 32) & 0xFFFF_FFFFL; }
+
+    /** 提交与检查微秒（从 lastTimings 解包）。 */
+    public static long submitMicros(long t) { return t & 0xFFFF_FFFFL; }
+
     /** 创建与销毁的 Vulkan 句柄差；0 表示没有泄漏。 */
     public static native long liveHandles();
 

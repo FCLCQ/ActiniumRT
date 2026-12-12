@@ -78,6 +78,7 @@ public final class RtReportCommand extends CommandBase {
                     if (rc == 0) {
                         sb.append(" passes=").append(fw.NativeBridge.passCount());
                         sb.append(" live=").append(fw.NativeBridge.liveHandles());
+                        sb.append(" dev=").append(fw.NativeBridge.deviceInfo());
                     }
                 } else {
                     sb.append(" err=").append(fw.NativeBridge.error());
