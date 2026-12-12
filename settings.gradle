@@ -2,11 +2,13 @@ pluginManagement {
     repositories {
         // The development plugin and the Outlands toolchain live in these repositories.
         mavenLocal()
+        // 官方源优先：镜像站（aliyun / jsdu）偶发 502，放在后面只做加速，
+        // 基础设施故障时不会拖垮整次解析。
+        gradlePluginPortal()
+        mavenCentral()
         maven { url = 'https://maven.aliyun.com/repository/central/' }
         maven { url = 'https://nexus.jsdu.cn/repository/' }
         maven { url = 'https://maven.outlands.top/releases/' }
-        gradlePluginPortal()
-        mavenCentral()
     }
 }
 
