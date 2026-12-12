@@ -63,7 +63,18 @@ public final class CommandHandler extends CommandBase {
             ByteBuffer tex = ByteBuffer.allocateDirect(2 * 2 * 4);
             t.append(" tex=").append(NativeBridge.createTexture(9101, 2, 2, 0, 1, 0))
              .append('/').append(NativeBridge.uploadTexture(9101, tex, 2 * 2 * 4))
-             .append('/').append(NativeBridge.bindTexture(9101));
+             .append('/').append(NativeBridge.bindTexture(0, 9101));
+            // 采样器选项：最近邻 + repeat 的纹理挂到另一个槽
+            t.append(" tex2=").append(NativeBridge.createTexture(9102, 2, 2, 0, 0, 1))
+             .append('/').append(NativeBridge.uploadTexture(9102, tex, 2 * 2 * 4))
+             .append('/').append(NativeBridge.bindTexture(1, 9102));
+            // 四个缓冲槽全部绑上
+            int slotsOk = 0;
+            for (int slot = 0; slot < 4; slot++) {
+                if (NativeBridge.createBuffer(9010 + slot, 256) == 0
+                        && NativeBridge.bindBuffer(slot, 9010 + slot) == 0) slotsOk++;
+            }
+            t.append(" slots=").append(slotsOk);
             if (NativeBridge.hasAccel() == 1) {
                 t.append(" blas=").append(NativeBridge.buildBlas(9201, 9001, 3));
                 ByteBuffer inst = ByteBuffer.allocateDirect(13 * 4).order(ByteOrder.nativeOrder());
@@ -89,7 +100,8 @@ public final class CommandHandler extends CommandBase {
              .append(r2).append('/').append(e)
              .append(" gpuUs=").append(n > 0 ? timings.getInt(0) : -1);
             NativeBridge.bindBuffer(0, 0);
-            NativeBridge.bindTexture(0);
+            NativeBridge.bindTexture(0, 0);
+            NativeBridge.bindTexture(1, 0);
             NativeBridge.bindAccel(0);
             t.append(" live=").append(NativeBridge.liveHandles());
             r.append('\n').append(t);

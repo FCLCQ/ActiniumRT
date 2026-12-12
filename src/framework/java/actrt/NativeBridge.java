@@ -123,8 +123,8 @@ public final class NativeBridge {
     /** 上传纹理内容（RGBA8 每像素 4 字节，RGBA16F 每像素 8 字节）。 */
     public static native int uploadTexture(int id, ByteBuffer data, int size);
 
-    /** 把纹理接到 binding 1 的槽位 0；id 传 0 恢复场景色。 */
-    public static native int bindTexture(int id);
+    /** 把纹理接到 binding 1 的槽位 0..3；id 传 0 恢复场景色。 */
+    public static native int bindTexture(int slot, int id);
 
     /** dispatch 微秒（从 lastTimings 解包）。 */
     public static long dispatchMicros(long t) { return (t >>> 32) & 0xFFFF_FFFFL; }

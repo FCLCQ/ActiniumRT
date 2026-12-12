@@ -1303,14 +1303,15 @@ pub extern "system" fn Java_actrt_NativeBridge_uploadTexture(
 /// 把纹理绑到 binding 1；id 传 0 恢复场景色。返回 0 表示成功。
 #[no_mangle]
 pub extern "system" fn Java_actrt_NativeBridge_bindTexture(
-    _env: *mut c_void, _this: *mut c_void, id: i32,
+    _env: *mut c_void, _this: *mut c_void, slot: i32, id: i32,
 ) -> i32 {
+    if slot < 0 || slot as u32 >= SLOTS { return 2; }
     let mut g = GPU.lock().unwrap();
     match g.0.as_mut() {
         Some(gpu) => {
             if id != 0 && !gpu.textures.contains_key(&(id as u32)) { return 6; }
-            gpu.bound_tex = id.max(0) as u32;
-            gpu.bound_textures[0] = id.max(0) as u32;
+            if slot == 0 { gpu.bound_tex = id.max(0) as u32; }
+            gpu.bound_textures[slot as usize] = id.max(0) as u32;
             if gpu.cap > 0 { let n = gpu.cap; let _ = unsafe { gpu.rewrite_all_slots(n) }; }
             0
         }
