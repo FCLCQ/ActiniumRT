@@ -77,8 +77,11 @@ public final class RtReportCommand extends CommandBase {
                     sb.append(" initRc=").append(rc);
                     if (rc == 0) {
                         sb.append(" passes=").append(fw.NativeBridge.passCount());
-                        sb.append(" live=").append(fw.NativeBridge.liveHandles());
+                        sb.append(" accel=").append(fw.NativeBridge.hasAccel())
+                          .append(" rayQuery=").append(fw.NativeBridge.hasRayQuery());
+                        sb.append(" live0=").append(fw.NativeBridge.liveHandles());
                         sb.append(" dev=").append(fw.NativeBridge.deviceInfo());
+                        sb.append('\n').append(selfTest());
                     }
                 } else {
                     sb.append(" err=").append(fw.NativeBridge.error());
@@ -142,6 +145,50 @@ public final class RtReportCommand extends CommandBase {
             w.print(b);
         }
         return out;
+    }
+
+    /**
+     * 框架自检：缓冲上传、纹理上传、BLAS/TLAS 构建、描述符绑定各跑一次，
+     * 用返回码说明每一步的结果。不依赖游戏世界，也不改动画面。
+     */
+    private static String selfTest() {
+        StringBuilder r = new StringBuilder("自检: ");
+        try {
+            java.nio.ByteBuffer verts = java.nio.ByteBuffer.allocateDirect(3 * 12)
+                    .order(java.nio.ByteOrder.nativeOrder());
+            verts.putFloat(0, 0); verts.putFloat(4, 0); verts.putFloat(8, 1);
+            verts.putFloat(12, 0); verts.putFloat(16, 0); verts.putFloat(20, 1);
+            verts.putFloat(24, 1); verts.putFloat(28, 0); verts.putFloat(32, 1);
+            r.append("buffer=").append(fw.NativeBridge.createBuffer(9001, 3 * 12));
+            r.append(" upload=").append(fw.NativeBridge.uploadBuffer(9001, verts, 3 * 12));
+            r.append(" bind=").append(fw.NativeBridge.bindBuffer(0, 9001));
+
+            java.nio.ByteBuffer tex = java.nio.ByteBuffer.allocateDirect(2 * 2 * 4);
+            r.append(" tex=").append(fw.NativeBridge.createTexture(9101, 2, 2, 0))
+             .append('/').append(fw.NativeBridge.uploadTexture(9101, tex, 2 * 2 * 4))
+             .append('/').append(fw.NativeBridge.bindTexture(9101));
+
+            if (fw.NativeBridge.hasAccel() == 1) {
+                r.append(" blas=").append(fw.NativeBridge.buildBlas(9201, 9001, 3));
+                java.nio.ByteBuffer inst = java.nio.ByteBuffer.allocateDirect(13 * 4)
+                        .order(java.nio.ByteOrder.nativeOrder());
+                inst.putFloat(0, 9201);
+                float[] ident = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+                for (int i = 0; i < 12; i++) inst.putFloat(4 + i * 4, ident[i]);
+                r.append(" inst=").append(fw.NativeBridge.createBuffer(9002, 13 * 4))
+                 .append('/').append(fw.NativeBridge.uploadBuffer(9002, inst, 13 * 4));
+                r.append(" tlas=").append(fw.NativeBridge.buildTlas(9202, 9002, 1));
+                r.append(" bindAs=").append(fw.NativeBridge.bindAccel(9202));
+            }
+            fw.NativeBridge.bindBuffer(0, 0);
+            fw.NativeBridge.bindTexture(0);
+            fw.NativeBridge.bindAccel(0);
+            r.append(" live=").append(fw.NativeBridge.liveHandles());
+        } catch (Throwable t) {
+            r.append(" 异常: ").append(t);
+        }
+        System.out.println("[ActiniumRT] " + r);
+        return r.toString();
     }
 
     private static void field(StringBuilder b, String key, String value, boolean comma) {
