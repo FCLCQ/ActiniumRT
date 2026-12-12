@@ -14,7 +14,7 @@ import java.nio.FloatBuffer;
 final class ShadowComposite {
     private int prog, vao, vbo, tex;
     private int texW, texH;
-    private int uTex, uGameDepth, uUseDepth, uNear, uFar, uUpsample, uTexel;
+    private int uTex, uGameDepth, uUseDepth, uNear, uFar, uUpsample, uTexel, uDepthTol;
     private static int debugLogged = 0;
     static int drawCount = 0;
 
@@ -30,6 +30,7 @@ final class ShadowComposite {
                 "uniform int useDepth;\n" +
                 "uniform float nearPlane;\n" +
                 "uniform float farPlane;\n" +
+                "uniform float depthTol;\n" +
                 "uniform int upsample;\n" +
                 "uniform vec2 texelSize;\n" +
                 "float lin(float d){ return (nearPlane*farPlane)/(farPlane - d*(farPlane-nearPlane)); }\n" +
@@ -39,7 +40,7 @@ final class ShadowComposite {
                 "  float rtZ = (s.g*65280.0 + s.b*255.0)/65535.0;\n" +
                 "  float gLin = lin(texture(gd, uv).r);\n" +
                 "  float rLin = lin(rtZ);\n" +
-                "  return (gLin < rLin - max(0.05, rLin*0.002)) ? 1.0 : s.r;\n" +
+                "  return (gLin < rLin - max(depthTol, rLin*0.002)) ? 1.0 : s.r;\n" +
                 "}\n" +
                 "void main(){\n" +
                 "  float vis;\n" +
@@ -75,6 +76,7 @@ final class ShadowComposite {
         uUseDepth = GL20.glGetUniformLocation(prog, "useDepth");
         uNear = GL20.glGetUniformLocation(prog, "nearPlane");
         uFar = GL20.glGetUniformLocation(prog, "farPlane");
+        uDepthTol = GL20.glGetUniformLocation(prog, "depthTol");
         uUpsample = GL20.glGetUniformLocation(prog, "upsample");
         uTexel = GL20.glGetUniformLocation(prog, "texelSize");
 
@@ -132,6 +134,7 @@ final class ShadowComposite {
         GL20.glUniform1i(uUseDepth, useDepth ? 1 : 0);
         GL20.glUniform1f(uNear, nearPlane);
         GL20.glUniform1f(uFar, farPlane);
+        GL20.glUniform1f(uDepthTol, com.example.actrt.RtConfig.depthTolerance);
         boolean up = upsample && useDepth;
         GL20.glUniform1i(uUpsample, up ? 1 : 0);
         GL20.glUniform2f(uTexel, texW > 0 ? 1.0f / texW : 1.0f / screenW,

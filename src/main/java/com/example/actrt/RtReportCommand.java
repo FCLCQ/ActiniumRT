@@ -178,7 +178,7 @@ public final class RtReportCommand extends CommandBase {
                 + " player=" + RtConfig.playerShadow
                 + " lights=" + RtConfig.dynamicLights + "/" + RtConfig.lightShadows
                 + "/" + RtConfig.lightStrength
-                + " depthMask=" + RtConfig.depthMask
+                + " depthMask=" + RtConfig.depthMask + "/" + RtConfig.depthTolerance
                 + " upsample=" + RtConfig.depthUpsample
                 + " cache=" + RtConfig.geometryCache
                 + " debugStats=" + RtConfig.debugStats;

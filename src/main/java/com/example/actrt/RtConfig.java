@@ -28,7 +28,9 @@ public final class RtConfig {
     public static int lightStrength = 100;      // 点光源强度，0..200
     public static boolean compatPack = true;    // 安装并选中随包附带的 Iris 兼容光影包
     public static boolean depthUpsample = false; // 对 RT 缓冲做深度感知（双边）上采样
-    public static boolean depthMask = true;     // 游戏表面更近处丢弃 RT 着色
+    public static boolean depthMask = true;
+    /** 深度掩码容差（格）。默认 0.05；斜视地面时半分辨率缓冲需要更宽的容差。 */
+    public static float depthTolerance = 0.05f;     // 游戏表面更近处丢弃 RT 着色
     public static boolean sunShadows = true;    // 光追太阳/月亮阴影（AO 与点光源各自独立）
 
     private static File file;
@@ -49,6 +51,17 @@ public final class RtConfig {
         } catch (NumberFormatException e) {
             System.out.println("[ActiniumRT] config: ignoring invalid " + key + "=\"" + raw
                     + "\", keeping " + def);
+            return def;
+        }
+    }
+
+    private static float floatProp(Properties p, String key, float def) {
+        String v = p.getProperty(key);
+        if (v == null) return def;
+        try {
+            float f = Float.parseFloat(v.trim());
+            return Float.isFinite(f) && f >= 0f ? f : def;
+        } catch (NumberFormatException e) {
             return def;
         }
     }
@@ -86,6 +99,7 @@ public final class RtConfig {
                 compatPack = boolProp(p, "compatPack", true);
                 depthUpsample = boolProp(p, "depthUpsample", false);
                 depthMask = boolProp(p, "depthMask", true);
+                depthTolerance = floatProp(p, "depthTolerance", 0.05f);
                 sunShadows = boolProp(p, "sunShadows", true);
                 aoStrength = Math.max(0, Math.min(100, intProp(p, "aoStrength", 60)));
                 aoSamples = Math.max(1, Math.min(8, intProp(p, "aoSamples", 4)));
@@ -121,6 +135,7 @@ public final class RtConfig {
             p.setProperty("compatPack", Boolean.toString(compatPack));
             p.setProperty("depthUpsample", Boolean.toString(depthUpsample));
             p.setProperty("depthMask", Boolean.toString(depthMask));
+            p.setProperty("depthTolerance", Float.toString(depthTolerance));
             p.setProperty("sunShadows", Boolean.toString(sunShadows));
             p.setProperty("aoSamples", Integer.toString(aoSamples));
             p.setProperty("geometryCache", Boolean.toString(geometryCache));
