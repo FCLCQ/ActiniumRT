@@ -36,6 +36,13 @@
 | `bindTexture(id)` | 把纹理接到 binding 1；0 恢复场景色 |
 | `setOutputFormat(format)` | 0 = RGBA8（每像素 4 字节），1 = RGBA32F（每像素 16 字节原始浮点） |
 | `outBytes(w, h, format)` | 按格式算出调用方应分配的 out 字节数 |
+| `hasAccel()` / `hasRayQuery()` | 设备是否启用了加速结构与 ray_query |
+| `buildBlas(id, vertexBufferId, vertexCount)` | 用缓冲里的三角形汤构建底层加速结构 |
+| `bindAccel(id)` | 把加速结构接到 binding 2；0 解绑 |
+
+加速结构是可选项：设备缺 `VK_KHR_acceleration_structure`、`buffer_device_address`、
+`deferred_host_operations` 任一，或特性查询不通过时，框架不启用这些扩展、`as_loader`
+为 None，`hasAccel()` 返回 0，纯 compute 路径完全不受影响。
 
 `render()` 只提交一次、只等一个 fence；结果延迟一帧交付（帧首用 `vkGetFenceStatus`
 非阻塞检查上一帧），后处理允许这种延迟，因此没有画质代价。

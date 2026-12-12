@@ -74,6 +74,18 @@ public final class NativeBridge {
     /** 把缓冲绑到通道槽位：0 对应 binding 0，1 对应 binding 3；id 传 0 恢复默认。 */
     public static native int bindBuffer(int slot, int id);
 
+    /** 设备是否启用了加速结构（BLAS/TLAS）。 */
+    public static native int hasAccel();
+
+    /** 设备是否启用了 ray_query。 */
+    public static native int hasRayQuery();
+
+    /** 用缓冲资源里的三角形汤构建底层加速结构；vertexCount 需为 3 的倍数。 */
+    public static native int buildBlas(int id, int vertexBufferId, int vertexCount);
+
+    /** 把加速结构接到 binding 2；id 传 0 解绑。 */
+    public static native int bindAccel(int id);
+
     /** 设置输出格式：0 = RGBA8（每像素 4 字节），1 = RGBA32F（每像素 16 字节原始浮点）。 */
     public static native int setOutputFormat(int format);
 
