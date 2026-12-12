@@ -92,7 +92,7 @@ jobs:
           names = set(z.namelist())
           for need in ('assets/actrt/native/arm64-v8a/libactrt.so',
                        'mcmod.info',
-                       'actrt/ActiniumRt.class',
+                       'actrt/ActrtMod.class',
                        'actrt/NativeBridge.class'):
               assert need in names, '缺少 ' + need
           info = json.loads(z.read('mcmod.info'))['modList'][0]
@@ -105,7 +105,7 @@ jobs:
           set -euo pipefail
           jar=$(ls build/libs/*.jar | grep -v -- '-dev\.jar$')
           gradle=$(sed -n "s/^version = '\([0-9.]*\)'.*/\1/p" build.gradle)
-          java=$(sed -n 's/.*version = "\([0-9.]*\)".*/\1/p' src/framework/java/actrt/ActiniumRt.java | head -1)
+          java=$(sed -n 's/.*version = "\([0-9.]*\)".*/\1/p' src/framework/java/actrt/ActrtMod.java | head -1)
           meta=$(python3 -c "import json,sys,zipfile; print(json.loads(zipfile.ZipFile(sys.argv[1]).read('mcmod.info'))['modList'][0]['version'])" "$jar")
           echo "gradle=$gradle java=$java mcmod.info=$meta"
           test "$gradle" = "$java"
