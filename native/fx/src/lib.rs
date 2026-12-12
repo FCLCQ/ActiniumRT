@@ -76,6 +76,8 @@ struct Gpu {
     /// 加速结构：id -> (as, buffer, memory, device_address)。
     accels: std::collections::HashMap<u32,
         (vk::AccelerationStructureKHR, vk::Buffer, vk::DeviceMemory, u64)>,
+    /// 各 id 是否为顶层结构（TLAS）。TLAS 不能被当作实例引用。
+    accel_top: std::collections::HashMap<u32, bool>,
     /// 当前绑到 binding 2 的加速结构 id。
     bound_accel: u32,
     /// 输入纹理：id -> (image, view, memory, w, h)。给通道传入任意图像。
@@ -269,7 +271,8 @@ impl Gpu {
                  cb: vk::CommandBuffer::null(), fence: [vk::Fence::null(); 2],
                  read_buf_b: vk::Buffer::null(), read_mem_b: vk::DeviceMemory::null(),
                  flip: 0, pending: [false; 2], last_n: 0, created: 0, destroyed: 0,
-                 accels: std::collections::HashMap::new(), bound_accel: 0,
+                 accels: std::collections::HashMap::new(), accel_top: std::collections::HashMap::new(),
+                 bound_accel: 0,
                  textures: std::collections::HashMap::new(), bound_tex: 0,
                  resources: std::collections::HashMap::new(), bound0: 0, bound3: 0,
                  as_loader, ray_query: has_rq,
@@ -1226,6 +1229,7 @@ pub extern "system" fn Java_fw_NativeBridge_buildBlas(
             let addr = loader.get_acceleration_structure_device_address(
                 &vk::AccelerationStructureDeviceAddressInfoKHR::default()
                     .acceleration_structure(accel));
+            gpu.accel_top.insert(id as u32, false);
             if let Some((oa, ob, om, _)) = gpu.accels.remove(&(id as u32)) {
                 loader.destroy_acceleration_structure(oa, None);
                 gpu.device.destroy_buffer(ob, None);
@@ -1234,6 +1238,145 @@ pub extern "system" fn Java_fw_NativeBridge_buildBlas(
             }
             gpu.accels.insert(id as u32, (accel, ab, am, addr));
             gpu.created += 3;
+            0
+        },
+        None => 5,
+    }
+}
+
+/// 构建顶层加速结构（TLAS）。
+/// 实例缓冲布局：每个实例 13 个 float —— [blasId, 3x4 变换矩阵（行主序）]。
+/// 返回 0 表示成功；设备不支持时返回 7。
+#[no_mangle]
+pub extern "system" fn Java_fw_NativeBridge_buildTlas(
+    env: *mut c_void, _this: *mut c_void, id: i32, instance_id: i32, instance_count: i32,
+) -> i32 {
+    if id <= 0 || instance_id <= 0 || instance_count <= 0 { return 2; }
+    let mut g = GPU.lock().unwrap();
+    match g.0.as_mut() {
+        Some(gpu) => unsafe {
+            let loader = match gpu.as_loader.as_ref() { Some(l) => l.clone(), None => return 7 };
+            let (_ibuf, _, isize) = match gpu.resources.get(&(instance_id as u32)) {
+                Some(r) => (r.0, r.1, r.2),
+                None => return 6,
+            };
+            if (instance_count as u64) * 13 * 4 > isize { return 8; }
+            // 把 [blasId, 12 floats] 转成 Vulkan 实例结构；直接在 CPU 上转换后写回同一缓冲。
+            let iptr = match gpu.device.map_memory(
+                gpu.resources.get(&(instance_id as u32)).map(|r| r.1).unwrap_or(vk::DeviceMemory::null()),
+                0, ((instance_count as u64) * 13 * 4) as u64, vk::MemoryMapFlags::empty()) {
+                Ok(p) => p as *mut f32,
+                Err(_) => return 4,
+            };
+            let src: Vec<f32> = std::slice::from_raw_parts(iptr, (instance_count as usize) * 13).to_vec();
+            let mut insts: Vec<vk::AccelerationStructureInstanceKHR> = Vec::with_capacity(instance_count as usize);
+            for i in 0..instance_count as usize {
+                let base = i * 13;
+                let blas_id = src[base] as u32;
+                let entry = match gpu.accels.get(&blas_id) {
+                    Some(e) if gpu.accel_top.get(&blas_id).copied() != Some(true) => e,
+                    _ => { gpu.device.unmap_memory(gpu.resources.get(&(instance_id as u32)).map(|r| r.1).unwrap_or(vk::DeviceMemory::null())); return 6; }
+                };
+                let mut m = [0f32; 12];
+                for k in 0..12 { m[k] = src[base + 1 + k]; }
+                insts.push(vk::AccelerationStructureInstanceKHR {
+                    transform: vk::TransformMatrixKHR {
+                        matrix: [m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]],
+                    },
+                    instance_custom_index_and_mask: vk::Packed24_8::new(i as u32, 0xFF),
+                    instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(0,
+                        vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE.as_raw() as u8),
+                    acceleration_structure_reference: vk::AccelerationStructureReferenceKHR {
+                        device_handle: entry.3,
+                    },
+                });
+            }
+            gpu.device.unmap_memory(gpu.resources.get(&(instance_id as u32)).map(|r| r.1).unwrap_or(vk::DeviceMemory::null()));
+            // 实例数组写进一个独立的设备缓冲（必须 SHADER_DEVICE_ADDRESS）
+            let bytes = (insts.len() as u64) * std::mem::size_of::<vk::AccelerationStructureInstanceKHR>() as u64;
+            let (inst_buf, inst_mem) = match gpu.buffer(bytes,
+                vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
+                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+                Ok(v) => v, Err(_) => return 3,
+            };
+            if let Ok(dst) = gpu.device.map_memory(inst_mem, 0, bytes, vk::MemoryMapFlags::empty()) {
+                std::ptr::copy_nonoverlapping(insts.as_ptr() as *const u8, dst as *mut u8, bytes as usize);
+                gpu.device.unmap_memory(inst_mem);
+            }
+            let dev_addr = gpu.device.get_buffer_device_address(
+                &vk::BufferDeviceAddressInfo::default().buffer(inst_buf));
+            let geom = vk::AccelerationStructureGeometryKHR::default()
+                .geometry_type(vk::GeometryTypeKHR::INSTANCES)
+                .flags(vk::GeometryFlagsKHR::OPAQUE)
+                .geometry(vk::AccelerationStructureGeometryDataKHR {
+                    instances: vk::AccelerationStructureGeometryInstancesDataKHR::default()
+                        .array_of_pointers(false)
+                        .data(vk::DeviceOrHostAddressConstKHR { device_address: dev_addr }),
+                });
+            let geoms = [geom];
+            let build = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+                .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
+                .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+                .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+                .geometries(&geoms);
+            let prim = [instance_count as u32];
+            let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+            loader.get_acceleration_structure_build_sizes(
+                vk::AccelerationStructureBuildTypeKHR::DEVICE, &build, &prim, &mut sizes);
+            let (ab, am) = match gpu.buffer(sizes.acceleration_structure_size,
+                vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR
+                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+                Ok(v) => v, Err(_) => return 3,
+            };
+            let accel = match loader.create_acceleration_structure(
+                &vk::AccelerationStructureCreateInfoKHR::default()
+                    .buffer(ab).size(sizes.acceleration_structure_size)
+                    .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL), None) {
+                Ok(a) => a,
+                Err(_) => {
+                    gpu.device.destroy_buffer(ab, None); gpu.device.free_memory(am, None);
+                    return 3;
+                }
+            };
+            let (sb, sm) = match gpu.buffer(sizes.build_scratch_size,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+                Ok(v) => v,
+                Err(_) => {
+                    loader.destroy_acceleration_structure(accel, None);
+                    gpu.device.destroy_buffer(ab, None); gpu.device.free_memory(am, None);
+                    return 3;
+                }
+            };
+            let scratch = gpu.device.get_buffer_device_address(
+                &vk::BufferDeviceAddressInfo::default().buffer(sb));
+            let bi = build.dst_acceleration_structure(accel)
+                .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch });
+            let range = [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(prim[0])];
+            let ranges: &[&[vk::AccelerationStructureBuildRangeInfoKHR]] = &[&range];
+            let rc = gpu.submit_now(|cb| {
+                loader.cmd_build_acceleration_structures(cb, &[bi], ranges);
+            });
+            gpu.device.destroy_buffer(sb, None); gpu.device.free_memory(sm, None);
+            gpu.device.destroy_buffer(inst_buf, None); gpu.device.free_memory(inst_mem, None);
+            if rc.is_err() {
+                loader.destroy_acceleration_structure(accel, None);
+                gpu.device.destroy_buffer(ab, None); gpu.device.free_memory(am, None);
+                return 4;
+            }
+            let addr = loader.get_acceleration_structure_device_address(
+                &vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(accel));
+            if let Some((oa, ob, om, _)) = gpu.accels.remove(&(id as u32)) {
+                loader.destroy_acceleration_structure(oa, None);
+                gpu.device.destroy_buffer(ob, None); gpu.device.free_memory(om, None);
+                gpu.destroyed += 3;
+            }
+            gpu.accels.insert(id as u32, (accel, ab, am, addr));
+            gpu.accel_top.insert(id as u32, true);
+            gpu.created += 3;
+            let _ = env;
             0
         },
         None => 5,

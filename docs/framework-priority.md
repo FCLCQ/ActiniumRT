@@ -38,6 +38,7 @@
 | `outBytes(w, h, format)` | 按格式算出调用方应分配的 out 字节数 |
 | `hasAccel()` / `hasRayQuery()` | 设备是否启用了加速结构与 ray_query |
 | `buildBlas(id, vertexBufferId, vertexCount)` | 用缓冲里的三角形汤构建底层加速结构 |
+| `buildTlas(id, instanceBufferId, instanceCount)` | 构建顶层加速结构；实例缓冲每项 13 个 float：`[blasId, 3x4 变换]` |
 | `bindAccel(id)` | 把加速结构接到 binding 2；0 解绑 |
 
 加速结构是可选项：设备缺 `VK_KHR_acceleration_structure`、`buffer_device_address`、

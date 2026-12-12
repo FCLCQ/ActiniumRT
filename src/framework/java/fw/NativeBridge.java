@@ -83,6 +83,12 @@ public final class NativeBridge {
     /** 用缓冲资源里的三角形汤构建底层加速结构；vertexCount 需为 3 的倍数。 */
     public static native int buildBlas(int id, int vertexBufferId, int vertexCount);
 
+    /**
+     * 构建顶层加速结构（TLAS）。
+     * 实例缓冲布局：每个实例 13 个 float —— [blasId, 3x4 变换矩阵（行主序）]。
+     */
+    public static native int buildTlas(int id, int instanceBufferId, int instanceCount);
+
     /** 把加速结构接到 binding 2；id 传 0 解绑。 */
     public static native int bindAccel(int id);
 
