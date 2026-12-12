@@ -7,6 +7,14 @@ group = 'dev.actrt'
 version = '0.1.0'
 base { archivesName = 'actrt' }
 
+// 依赖仓库顺序即查询顺序。MCP 映射与 Forge 产物只在官方源上齐全，
+// 把它们放在插件默认的镜像之前，镜像 502 时就不会拖垮整个解析。
+repositories {
+    maven { url = 'https://maven.minecraftforge.net/' }
+    maven { url = 'https://maven.cleanroommc.com' }
+    mavenCentral()
+}
+
 unimined.minecraft {
     version '1.12.2'
     mappings { mcp 'stable', '39-1.12' }
