@@ -56,6 +56,10 @@ public final class RtPass {
     private static final int R_NONE = 0, R_NO_CONTENT = 1, R_SAME_CAM_SKIP = 2,
             R_EMPTY_SCENE = 3, R_NATIVE_FAIL = 4, R_RAN = 5;
     private static int lastOutcome = R_NONE;
+    /** 自上次输出以来的各分支计数与移动帧数。 */
+    private static final int[] outcomeCount = new int[6];
+    private static int movingFrames;
+    private static int sampledFrames;
     private static String lastDetail = "";
     private static int lastLoggedOutcome = -2;
     /** 自适应 AO：高于上限降样本，低于下限回升，带滞回避免抖动。 */
@@ -240,11 +244,22 @@ public final class RtPass {
                 lastDetail = SceneGeometry.lightGridCellCount() > 0
                         ? ("grid=" + SceneGeometry.lightGridCellCount() + " rev=" + SceneGeometry.staticRevision())
                         : "grid=none";
-                if (lastOutcome != lastLoggedOutcome && (rtFrame % 60) == 0) {
-                    lastLoggedOutcome = lastOutcome;
-                    System.out.println("[ActiniumRT] pass outcome=" + outcomeName(lastOutcome)
-                            + " cam=" + (sameCam ? "static" : "moving")
-                            + " " + lastDetail + " frame=" + rtFrame);
+                outcomeCount[lastOutcome]++;
+                sampledFrames++;
+                if (!sameCam) movingFrames++;
+                if (sampledFrames >= 120) {
+                    StringBuilder sb = new StringBuilder("[ActiniumRT] pass 120f: ran=")
+                            .append(outcomeCount[R_RAN])
+                            .append(" skip=").append(outcomeCount[R_SAME_CAM_SKIP])
+                            .append(" empty=").append(outcomeCount[R_EMPTY_SCENE])
+                            .append(" fail=").append(outcomeCount[R_NATIVE_FAIL])
+                            .append(" noContent=").append(outcomeCount[R_NO_CONTENT])
+                            .append(" moving=").append(movingFrames)
+                            .append(" nativeMs=").append(lastNativeNs / 1000000L)
+                            .append(" ").append(lastDetail);
+                    System.out.println(sb);
+                    java.util.Arrays.fill(outcomeCount, 0);
+                    sampledFrames = 0; movingFrames = 0;
                 }
                 lastBuildNs = t1 - t0;
                 lastNativeNs = t2 - t1;
