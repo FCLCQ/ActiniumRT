@@ -65,6 +65,15 @@ public final class NativeBridge {
     /** 上一次 render 的耗时：高 32 位 dispatch 微秒，低 32 位提交与检查微秒。 */
     public static native long lastTimings();
 
+    /** 创建一个可读写的存储缓冲；id 由调用方给出，重复使用同 id 会替换旧缓冲。 */
+    public static native int createBuffer(int id, int size);
+
+    /** 把字节写入指定缓冲，超出容量的部分忽略。 */
+    public static native int uploadBuffer(int id, ByteBuffer data, int size);
+
+    /** 把缓冲绑到通道槽位：0 对应 binding 0，1 对应 binding 3；id 传 0 恢复默认。 */
+    public static native int bindBuffer(int slot, int id);
+
     /** dispatch 微秒（从 lastTimings 解包）。 */
     public static long dispatchMicros(long t) { return (t >>> 32) & 0xFFFF_FFFFL; }
 

@@ -73,6 +73,11 @@ struct Gpu {
     destroyed: u32,
     /// 设备摘要：init 时生成一次，供 deviceJson() 返回。
     device_info: String,
+    /// 通用存储缓冲：id -> (buffer, memory, size)。给通道传入任意数据。
+    resources: std::collections::HashMap<u32, (vk::Buffer, vk::DeviceMemory, u64)>,
+    /// 当前绑到 binding 0 与 binding 3 的资源 id（0 表示用默认缓冲）。
+    bound0: u32,
+    bound3: u32,
     /// 上一次 render 的 dispatch / 提交后检查耗时（微秒）。
     last_dispatch_us: u32,
     last_readback_us: u32,
@@ -210,6 +215,7 @@ impl Gpu {
                  cb: vk::CommandBuffer::null(), fence: [vk::Fence::null(); 2],
                  read_buf_b: vk::Buffer::null(), read_mem_b: vk::DeviceMemory::null(),
                  flip: 0, pending: [false; 2], last_n: 0, created: 0, destroyed: 0,
+                 resources: std::collections::HashMap::new(), bound0: 0, bound3: 0,
                  device_info: info, last_dispatch_us: 0, last_readback_us: 0,
                  cache };
         // binding 3 必须始终有效：Java 侧没有 depth 时用一个 1 个 float 的零缓冲代替。
@@ -462,6 +468,31 @@ impl Gpu {
             self.cap = n;
             self.pending = [false; 2];
         }
+        // 绑定了外部资源时，改写 binding 0 / binding 3 的指向
+        let b0 = if self.bound0 != 0 {
+            self.resources.get(&self.bound0).map(|(b, _, sz)| (*b, *sz))
+        } else { None };
+        let b3 = if self.bound3 != 0 {
+            self.resources.get(&self.bound3).map(|(b, _, sz)| (*b, *sz))
+        } else { None };
+        let mut writes: Vec<vk::WriteDescriptorSet> = Vec::new();
+        let b0_info = [vk::DescriptorBufferInfo::default()
+            .buffer(b0.map(|x| x.0).unwrap_or(self.out_buf))
+            .range(b0.map(|x| x.1).unwrap_or((n * 16) as u64))];
+        let b3_info = [vk::DescriptorBufferInfo::default()
+            .buffer(b3.unwrap().0)
+            .range(b3.unwrap().1)];
+        writes.push(vk::WriteDescriptorSet::default()
+            .dst_set(self.desc_set).dst_binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&b0_info));
+        if b3.is_some() {
+            writes.push(vk::WriteDescriptorSet::default()
+                .dst_set(self.desc_set).dst_binding(3)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&b3_info));
+        }
+        self.device.update_descriptor_sets(&writes, &[]);
         let info = [vk::DescriptorBufferInfo::default().buffer(self.out_buf).range((n * 16) as u64)];
         let image_info = [vk::DescriptorImageInfo::default().image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
             .image_view(self.scene_view).sampler(self.scene_sampler)];
@@ -536,6 +567,10 @@ impl Drop for Gpu {
         unsafe {
             let dev = &self.device;
             // 运行时注册的 pass（热重载）可能不在内置列表里
+            for (_, (b, m, _)) in self.resources.drain() {
+                if b != vk::Buffer::null() { dev.destroy_buffer(b, None); self.destroyed += 1; }
+                if m != vk::DeviceMemory::null() { dev.free_memory(m, None); self.destroyed += 1; }
+            }
             for p in self.pipelines.drain(..) { dev.destroy_pipeline(p, None); self.destroyed += 1; }
             for sh in self.shaders.drain(..) { dev.destroy_shader_module(sh, None); self.destroyed += 1; }
             for f in self.fence { if f != vk::Fence::null() { dev.destroy_fence(f, None); self.destroyed += 1; } }
@@ -730,6 +765,87 @@ pub extern "system" fn Java_fw_NativeBridge_lastTimings(
         Some(g) => (((g.last_dispatch_us as i64) << 32)
             | (g.last_readback_us as i64 & 0xFFFF_FFFF)) as i64,
         None => 0,
+    }
+}
+
+/// 创建一个可读写的存储缓冲。返回 0 表示成功。
+#[no_mangle]
+pub extern "system" fn Java_fw_NativeBridge_createBuffer(
+    _env: *mut c_void, _this: *mut c_void, id: i32, size: i32,
+) -> i32 {
+    if id <= 0 || size <= 0 { return 2; }
+    let mut g = GPU.lock().unwrap();
+    match g.0.as_mut() {
+        Some(gpu) => unsafe {
+            match gpu.buffer(size as u64,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST
+                    | vk::BufferUsageFlags::TRANSFER_SRC,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT) {
+                Ok((b, m)) => {
+                    if let Some((ob, om, _)) = gpu.resources.remove(&(id as u32)) {
+                        gpu.device.destroy_buffer(ob, None);
+                        gpu.device.free_memory(om, None);
+                        gpu.destroyed += 2;
+                    }
+                    gpu.resources.insert(id as u32, (b, m, size as u64));
+                    gpu.created += 2;
+                    0
+                }
+                Err(e) => { log(&format!("createBuffer({}) failed: {}", id, e)); 3 }
+            }
+        },
+        None => 5,
+    }
+}
+
+/// 把字节写进指定资源（大小由 buffer 决定，超出部分忽略）。返回 0 表示成功。
+#[no_mangle]
+pub extern "system" fn Java_fw_NativeBridge_uploadBuffer(
+    env: *mut c_void, _this: *mut c_void, id: i32, data_obj: *mut c_void, size: i32,
+) -> i32 {
+    if id <= 0 || size <= 0 || data_obj.is_null() { return 2; }
+    let ptr = unsafe { direct_addr(env, data_obj) };
+    if ptr.is_null() { return 3; }
+    let mut g = GPU.lock().unwrap();
+    match g.0.as_mut() {
+        Some(gpu) => unsafe {
+            match gpu.resources.get(&(id as u32)) {
+                Some((_, mem, cap)) => {
+                    let n = (size as u64).min(*cap);
+                    match gpu.device.map_memory(*mem, 0, n, vk::MemoryMapFlags::empty()) {
+                        Ok(dst) => {
+                            std::ptr::copy_nonoverlapping(ptr as *const u8, dst as *mut u8, n as usize);
+                            gpu.device.unmap_memory(*mem);
+                            0
+                        }
+                        Err(_) => 4,
+                    }
+                }
+                None => 6,
+            }
+        },
+        None => 5,
+    }
+}
+
+/// 把资源绑到通道的存储缓冲槽：slot 0 对应 binding 0，slot 1 对应 binding 3。
+/// id 传 0 表示恢复默认缓冲。返回 0 表示成功。
+#[no_mangle]
+pub extern "system" fn Java_fw_NativeBridge_bindBuffer(
+    _env: *mut c_void, _this: *mut c_void, slot: i32, id: i32,
+) -> i32 {
+    let mut g = GPU.lock().unwrap();
+    match g.0.as_mut() {
+        Some(gpu) => {
+            if id != 0 && !gpu.resources.contains_key(&(id as u32)) { return 6; }
+            match slot {
+                0 => gpu.bound0 = id.max(0) as u32,
+                1 => gpu.bound3 = id.max(0) as u32,
+                _ => return 2,
+            }
+            0
+        }
+        None => 5,
     }
 }
 

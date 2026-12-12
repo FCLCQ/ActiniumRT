@@ -28,6 +28,9 @@
 | `liveHandles()` | 创建与销毁的 Vulkan 句柄差，泄漏自检 |
 | `deviceInfo()` | 设备名、厂商、API 版本、类型、驱动版本、特性 |
 | `lastTimings()` | 高 32 位 dispatch 微秒，低 32 位提交与检查微秒 |
+| `createBuffer(id, size)` | 创建通用存储缓冲，可读写、可从 CPU 上传 |
+| `uploadBuffer(id, ByteBuffer, size)` | 覆盖写入缓冲内容 |
+| `bindBuffer(slot, id)` | 把缓冲接到通道的 binding 0 或 binding 3；0 恢复默认 |
 
 `render()` 只提交一次、只等一个 fence；结果延迟一帧交付（帧首用 `vkGetFenceStatus`
 非阻塞检查上一帧），后处理允许这种延迟，因此没有画质代价。
