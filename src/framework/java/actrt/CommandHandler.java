@@ -33,7 +33,7 @@ public final class CommandHandler extends CommandBase {
                         String[] args) throws CommandException {
         String out = selfTest();
         sender.sendMessage(new TextComponentString(out));
-        System.out.println("[actrt] " + out);
+        System.out.println("[ActiniumRT] " + out);
     }
 
     private String selfTest() {
