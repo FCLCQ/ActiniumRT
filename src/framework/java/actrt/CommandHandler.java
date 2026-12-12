@@ -1,0 +1,88 @@
+package actrt;
+
+import net.minecraft.command.CommandBase;
+import net.minecraft.command.CommandException;
+import net.minecraft.command.ICommandSender;
+import net.minecraft.util.text.TextComponentString;
+import net.minecraftforge.client.ClientCommandHandler;
+
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+
+/**
+ * {@code /actrt fw}：框架自检。逐项执行缓冲、纹理、BLAS/TLAS 的创建与绑定，
+ * 用返回码说明每一步的结果，不依赖游戏世界，也不改动画面。
+ */
+public final class CommandHandler extends CommandBase {
+
+    public CommandHandler() {
+        ClientCommandHandler.instance.registerCommand(this);
+    }
+
+    @Override
+    public String getName() { return "actrt"; }
+
+    @Override
+    public String getUsage(ICommandSender sender) { return "/actrt fw"; }
+
+    @Override
+    public int getRequiredPermissionLevel() { return 0; }
+
+    @Override
+    public void execute(net.minecraft.server.MinecraftServer server, ICommandSender sender,
+                        String[] args) throws CommandException {
+        String out = selfTest();
+        sender.sendMessage(new TextComponentString(out));
+        System.out.println("[ActiniumRT] " + out);
+    }
+
+    private String selfTest() {
+        StringBuilder r = new StringBuilder("框架: ");
+        try {
+            r.append("loaded=").append(NativeBridge.isAvailable());
+            if (!NativeBridge.isAvailable()) {
+                return r.append(" err=").append(NativeBridge.error()).toString();
+            }
+            int rc = NativeBridge.init();
+            r.append(" initRc=").append(rc);
+            if (rc != 0) return r.toString();
+            r.append(" passes=").append(NativeBridge.passCount());
+            r.append(" accel=").append(NativeBridge.hasAccel())
+             .append(" rayQuery=").append(NativeBridge.hasRayQuery());
+            r.append(" live0=").append(NativeBridge.liveHandles());
+            r.append(" dev=").append(NativeBridge.deviceInfo());
+
+            ByteBuffer verts = ByteBuffer.allocateDirect(3 * 12).order(ByteOrder.nativeOrder());
+            verts.putFloat(0, 0).putFloat(4, 0).putFloat(8, 1);
+            verts.putFloat(12, 0).putFloat(16, 0).putFloat(20, 1);
+            verts.putFloat(24, 1).putFloat(28, 0).putFloat(32, 1);
+            StringBuilder t = new StringBuilder("自检: ");
+            t.append("buffer=").append(NativeBridge.createBuffer(9001, 3 * 12));
+            t.append(" upload=").append(NativeBridge.uploadBuffer(9001, verts, 3 * 12));
+            t.append(" bind=").append(NativeBridge.bindBuffer(0, 9001));
+            ByteBuffer tex = ByteBuffer.allocateDirect(2 * 2 * 4);
+            t.append(" tex=").append(NativeBridge.createTexture(9101, 2, 2, 0))
+             .append('/').append(NativeBridge.uploadTexture(9101, tex, 2 * 2 * 4))
+             .append('/').append(NativeBridge.bindTexture(9101));
+            if (NativeBridge.hasAccel() == 1) {
+                t.append(" blas=").append(NativeBridge.buildBlas(9201, 9001, 3));
+                ByteBuffer inst = ByteBuffer.allocateDirect(13 * 4).order(ByteOrder.nativeOrder());
+                inst.putFloat(0, 9201);
+                float[] ident = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+                for (int i = 0; i < 12; i++) inst.putFloat(4 + i * 4, ident[i]);
+                t.append(" inst=").append(NativeBridge.createBuffer(9002, 13 * 4))
+                 .append('/').append(NativeBridge.uploadBuffer(9002, inst, 13 * 4));
+                t.append(" tlas=").append(NativeBridge.buildTlas(9202, 9002, 1));
+                t.append(" bindAs=").append(NativeBridge.bindAccel(9202));
+            }
+            NativeBridge.bindBuffer(0, 0);
+            NativeBridge.bindTexture(0);
+            NativeBridge.bindAccel(0);
+            t.append(" live=").append(NativeBridge.liveHandles());
+            r.append('\n').append(t);
+        } catch (Throwable th) {
+            r.append(" 异常: ").append(th);
+        }
+        return r.toString();
+    }
+}

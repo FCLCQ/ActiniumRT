@@ -723,7 +723,7 @@ unsafe fn direct_addr(env: *mut c_void, obj: *mut c_void) -> *mut c_void {
 }
 
 #[no_mangle]
-pub extern "system" fn Java_fw_NativeBridge_init(_env: *mut c_void, _this: *mut c_void) -> i32 {
+pub extern "system" fn Java_actrt_NativeBridge_init(_env: *mut c_void, _this: *mut c_void) -> i32 {
     match unsafe { Gpu::new() } {
         Ok(g) => { let mut h = GPU.lock().unwrap(); h.0 = Some(g); 0 }
         Err(e) => { log(&format!("init failed: {}", e)); 1 }
@@ -731,7 +731,7 @@ pub extern "system" fn Java_fw_NativeBridge_init(_env: *mut c_void, _this: *mut 
 }
 
 #[no_mangle]
-pub extern "system" fn Java_fw_NativeBridge_render(
+pub extern "system" fn Java_actrt_NativeBridge_render(
     env: *mut c_void, _this: *mut c_void, pass: i32, w: i32, h: i32, time: f32,
     sw: i32, sh: i32, scene_obj: *mut c_void, out_obj: *mut c_void,
     depth_obj: *mut c_void, depth_w: i32, depth_h: i32,
@@ -773,7 +773,7 @@ pub extern "system" fn Java_fw_NativeBridge_render(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_fw_NativeBridge_shutdown(_env: *mut c_void, _this: *mut c_void) {
+pub extern "system" fn Java_actrt_NativeBridge_shutdown(_env: *mut c_void, _this: *mut c_void) {
     // 把 Gpu 从 holder 中取出，让它的 Drop 真正执行并释放所有
     // Vulkan 对象；先保存 cache 可以保持磁盘上的管线缓存是最新的。
     let mut holder = GPU.lock().unwrap();
@@ -784,7 +784,7 @@ pub extern "system" fn Java_fw_NativeBridge_shutdown(_env: *mut c_void, _this: *
 }
 
 #[no_mangle]
-pub extern "system" fn Java_fw_NativeBridge_registerPass(
+pub extern "system" fn Java_actrt_NativeBridge_registerPass(
     env: *mut c_void, _this: *mut c_void, spv_obj: *mut c_void, size: i32,
 ) -> i32 {
     if size <= 0 || size % 4 != 0 { return -1; }
@@ -832,7 +832,7 @@ pub extern "system" fn Java_fw_NativeBridge_registerPass(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_fw_NativeBridge_clearPasses(_env: *mut c_void, _this: *mut c_void) {
+pub extern "system" fn Java_actrt_NativeBridge_clearPasses(_env: *mut c_void, _this: *mut c_void) {
     let mut g = GPU.lock().unwrap();
     if let Some(gpu) = g.0.as_mut() {
         unsafe {
@@ -864,7 +864,7 @@ unsafe fn new_string_utf(env: *mut c_void, text: &str) -> *mut c_void {
 
 /// 是否启用了 ray_query（着色器里能用光追查询的前提）。
 #[no_mangle]
-pub extern "system" fn Java_fw_NativeBridge_hasRayQuery(
+pub extern "system" fn Java_actrt_NativeBridge_hasRayQuery(
     _env: *mut c_void, _this: *mut c_void,
 ) -> i32 {
     let g = GPU.lock().unwrap();
@@ -873,7 +873,7 @@ pub extern "system" fn Java_fw_NativeBridge_hasRayQuery(
 
 /// 是否启用了加速结构。
 #[no_mangle]
-pub extern "system" fn Java_fw_NativeBridge_hasAccel(
+pub extern "system" fn Java_actrt_NativeBridge_hasAccel(
     _env: *mut c_void, _this: *mut c_void,
 ) -> i32 {
     let g = GPU.lock().unwrap();
@@ -882,7 +882,7 @@ pub extern "system" fn Java_fw_NativeBridge_hasAccel(
 
 /// 设备摘要，init 后可用；未初始化时返回空串。
 #[no_mangle]
-pub extern "system" fn Java_fw_NativeBridge_deviceInfo(
+pub extern "system" fn Java_actrt_NativeBridge_deviceInfo(
     env: *mut c_void, _this: *mut c_void,
 ) -> *mut c_void {
     let guard = GPU.lock().unwrap();
@@ -893,7 +893,7 @@ pub extern "system" fn Java_fw_NativeBridge_deviceInfo(
 
 /// 上一次 render 的耗时：高 32 位 dispatch 微秒，低 32 位提交与检查微秒。
 #[no_mangle]
-pub extern "system" fn Java_fw_NativeBridge_lastTimings(
+pub extern "system" fn Java_actrt_NativeBridge_lastTimings(
     _env: *mut c_void, _this: *mut c_void,
 ) -> i64 {
     let guard = GPU.lock().unwrap();
@@ -906,7 +906,7 @@ pub extern "system" fn Java_fw_NativeBridge_lastTimings(
 
 /// 创建一个可读写的存储缓冲。返回 0 表示成功。
 #[no_mangle]
-pub extern "system" fn Java_fw_NativeBridge_createBuffer(
+pub extern "system" fn Java_actrt_NativeBridge_createBuffer(
     _env: *mut c_void, _this: *mut c_void, id: i32, size: i32,
 ) -> i32 {
     if id <= 0 || size <= 0 { return 2; }
@@ -936,7 +936,7 @@ pub extern "system" fn Java_fw_NativeBridge_createBuffer(
 
 /// 把字节写进指定资源（大小由 buffer 决定，超出部分忽略）。返回 0 表示成功。
 #[no_mangle]
-pub extern "system" fn Java_fw_NativeBridge_uploadBuffer(
+pub extern "system" fn Java_actrt_NativeBridge_uploadBuffer(
     env: *mut c_void, _this: *mut c_void, id: i32, data_obj: *mut c_void, size: i32,
 ) -> i32 {
     if id <= 0 || size <= 0 || data_obj.is_null() { return 2; }
@@ -967,7 +967,7 @@ pub extern "system" fn Java_fw_NativeBridge_uploadBuffer(
 /// 把资源绑到通道的存储缓冲槽：slot 0 对应 binding 0，slot 1 对应 binding 3。
 /// id 传 0 表示恢复默认缓冲。返回 0 表示成功。
 #[no_mangle]
-pub extern "system" fn Java_fw_NativeBridge_bindBuffer(
+pub extern "system" fn Java_actrt_NativeBridge_bindBuffer(
     _env: *mut c_void, _this: *mut c_void, slot: i32, id: i32,
 ) -> i32 {
     let mut g = GPU.lock().unwrap();
@@ -987,7 +987,7 @@ pub extern "system" fn Java_fw_NativeBridge_bindBuffer(
 
 /// 设置输出格式：0 = RGBA8（每像素 4 字节）、1 = RGBA32F（每像素 16 字节）。
 #[no_mangle]
-pub extern "system" fn Java_fw_NativeBridge_setOutputFormat(
+pub extern "system" fn Java_actrt_NativeBridge_setOutputFormat(
     _env: *mut c_void, _this: *mut c_void, format: i32,
 ) -> i32 {
     let mut g = GPU.lock().unwrap();
@@ -999,7 +999,7 @@ pub extern "system" fn Java_fw_NativeBridge_setOutputFormat(
 
 /// 创建输入纹理。format: 0 = RGBA8，1 = RGBA16F。返回 0 表示成功。
 #[no_mangle]
-pub extern "system" fn Java_fw_NativeBridge_createTexture(
+pub extern "system" fn Java_actrt_NativeBridge_createTexture(
     _env: *mut c_void, _this: *mut c_void, id: i32, w: i32, h: i32, format: i32,
 ) -> i32 {
     if id <= 0 || w <= 0 || h <= 0 { return 2; }
@@ -1070,7 +1070,7 @@ pub extern "system" fn Java_fw_NativeBridge_createTexture(
 
 /// 把字节上传进纹理（RGBA8 或 RGBA16F，按创建时的格式解释）。返回 0 表示成功。
 #[no_mangle]
-pub extern "system" fn Java_fw_NativeBridge_uploadTexture(
+pub extern "system" fn Java_actrt_NativeBridge_uploadTexture(
     env: *mut c_void, _this: *mut c_void, id: i32, data_obj: *mut c_void, size: i32,
 ) -> i32 {
     if id <= 0 || size <= 0 || data_obj.is_null() { return 2; }
@@ -1127,7 +1127,7 @@ pub extern "system" fn Java_fw_NativeBridge_uploadTexture(
 
 /// 把纹理绑到 binding 1；id 传 0 恢复场景色。返回 0 表示成功。
 #[no_mangle]
-pub extern "system" fn Java_fw_NativeBridge_bindTexture(
+pub extern "system" fn Java_actrt_NativeBridge_bindTexture(
     _env: *mut c_void, _this: *mut c_void, id: i32,
 ) -> i32 {
     let mut g = GPU.lock().unwrap();
@@ -1144,7 +1144,7 @@ pub extern "system" fn Java_fw_NativeBridge_bindTexture(
 /// 用已创建的缓冲资源（三角形汤，vec3 顶点）构建一个底层加速结构。
 /// 返回 0 表示成功；设备不支持加速结构时返回 7。
 #[no_mangle]
-pub extern "system" fn Java_fw_NativeBridge_buildBlas(
+pub extern "system" fn Java_actrt_NativeBridge_buildBlas(
     _env: *mut c_void, _this: *mut c_void, id: i32, vertex_id: i32, vertex_count: i32,
 ) -> i32 {
     if id <= 0 || vertex_id <= 0 || vertex_count < 3 { return 2; }
@@ -1248,7 +1248,7 @@ pub extern "system" fn Java_fw_NativeBridge_buildBlas(
 /// 实例缓冲布局：每个实例 13 个 float —— [blasId, 3x4 变换矩阵（行主序）]。
 /// 返回 0 表示成功；设备不支持时返回 7。
 #[no_mangle]
-pub extern "system" fn Java_fw_NativeBridge_buildTlas(
+pub extern "system" fn Java_actrt_NativeBridge_buildTlas(
     env: *mut c_void, _this: *mut c_void, id: i32, instance_id: i32, instance_count: i32,
 ) -> i32 {
     if id <= 0 || instance_id <= 0 || instance_count <= 0 { return 2; }
@@ -1385,7 +1385,7 @@ pub extern "system" fn Java_fw_NativeBridge_buildTlas(
 
 /// 把加速结构绑到 binding 2。返回 0 表示成功。
 #[no_mangle]
-pub extern "system" fn Java_fw_NativeBridge_bindAccel(
+pub extern "system" fn Java_actrt_NativeBridge_bindAccel(
     _env: *mut c_void, _this: *mut c_void, id: i32,
 ) -> i32 {
     let mut g = GPU.lock().unwrap();
@@ -1400,7 +1400,7 @@ pub extern "system" fn Java_fw_NativeBridge_bindAccel(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_fw_NativeBridge_liveHandles(
+pub extern "system" fn Java_actrt_NativeBridge_liveHandles(
     _env: *mut c_void, _this: *mut c_void,
 ) -> i64 {
     let guard = GPU.lock().unwrap();
@@ -1411,7 +1411,7 @@ pub extern "system" fn Java_fw_NativeBridge_liveHandles(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_fw_NativeBridge_passCount(_env: *mut c_void, _this: *mut c_void) -> i32 {
+pub extern "system" fn Java_actrt_NativeBridge_passCount(_env: *mut c_void, _this: *mut c_void) -> i32 {
     let g = GPU.lock().unwrap();
     g.0.as_ref().map(|gpu| gpu.pipelines.len() as i32).unwrap_or(0)
 }

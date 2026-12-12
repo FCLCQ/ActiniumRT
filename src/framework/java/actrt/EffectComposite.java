@@ -1,4 +1,4 @@
-package fw;
+package actrt;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.ScaledResolution;
