@@ -18,9 +18,9 @@ public final class RtConfig {
     public static int aoStrength = 60;     // RTAO 强度 0..100
     public static int aoSamples = 4;       // 每像素 RTAO 射线数 1..8
     public static boolean geometryCache = true; // 缓存静态方块几何（事件驱动）
-    public static boolean debugStats = false;
-    /** 按原生耗时自动在 4 与配置值之间调整 AO 样本数。 */
-    public static boolean adaptiveAo = true;   // 输出各阶段耗时日志
+    public static boolean debugStats = false;   // 输出各阶段耗时日志
+    /** 按原生耗时自动在 4 与配置值之间调整 AO 样本数；实测瓶颈不在样本数，默认关闭。 */
+    public static boolean adaptiveAo = false;
     public static boolean dynamicLights = true; // 移动点光源（手持光源 + 发光方块）
     public static boolean heldLight = true;     // 手持光源跟随玩家
     public static boolean itemLight = true;     // 掉落的发光物品也发出光照
@@ -91,7 +91,7 @@ public final class RtConfig {
                 aoSamples = Math.max(1, Math.min(8, intProp(p, "aoSamples", 4)));
                 geometryCache = boolProp(p, "geometryCache", true);
                 debugStats = boolProp(p, "debugStats", false);
-                adaptiveAo = boolProp(p, "adaptiveAo", true);
+                adaptiveAo = boolProp(p, "adaptiveAo", false);
             } catch (Throwable t) {
                 System.out.println("[ActiniumRT] config: cannot read " + f + ": " + t);
             }
