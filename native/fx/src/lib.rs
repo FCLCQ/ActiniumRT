@@ -59,6 +59,18 @@ struct Gpu {
     dummy_depth: vk::Buffer,
     dummy_depth_mem: vk::DeviceMemory,
     cache: vk::PipelineCache,
+    // ---- 每帧单次提交所需的复用资源 ----
+    cb: vk::CommandBuffer,
+    fence: [vk::Fence; 2],
+    read_buf_b: vk::Buffer,
+    read_mem_b: vk::DeviceMemory,
+    flip: usize,
+    pending: [bool; 2],
+    /// 上一帧产出、本帧可读的尺寸，用于延迟读回。
+    last_n: usize,
+    /// 统计：创建/销毁的句柄数，用于泄漏自检。
+    created: u32,
+    destroyed: u32,
 }
 
 unsafe fn system_entry() -> Result<ash::Entry, String> {
@@ -162,6 +174,9 @@ impl Gpu {
                  depth_buf: vk::Buffer::null(), depth_mem: vk::DeviceMemory::null(), depth_cap: 0,
                  depth_staging: vk::Buffer::null(), depth_staging_mem: vk::DeviceMemory::null(),
                  dummy_depth: vk::Buffer::null(), dummy_depth_mem: vk::DeviceMemory::null(),
+                 cb: vk::CommandBuffer::null(), fence: [vk::Fence::null(); 2],
+                 read_buf_b: vk::Buffer::null(), read_mem_b: vk::DeviceMemory::null(),
+                 flip: 0, pending: [false; 2], last_n: 0, created: 0, destroyed: 0,
                  cache };
         // binding 3 必须始终有效：Java 侧没有 depth 时用一个 1 个 float 的零缓冲代替。
         let (db, dm) = gpu.buffer(4, vk::BufferUsageFlags::STORAGE_BUFFER,
@@ -206,20 +221,38 @@ impl Gpu {
         }
     }
 
-    unsafe fn one_shot<F: FnOnce(vk::CommandBuffer)>(&self, f: F) -> Result<(), String> {
-        let cb = self.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default()
-            .command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))
-            .map_err(|e| format!("cb: {:?}", e))?[0];
-        self.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| format!("begin: {:?}", e))?;
-        f(cb);
+    /// 取得复用的主命令缓冲并开始记录。
+    unsafe fn begin_frame_cb(&mut self) -> Result<vk::CommandBuffer, String> {
+        if self.cb == vk::CommandBuffer::null() {
+            let cbs = self.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default()
+                .command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))
+                .map_err(|e| format!("cb: {:?}", e))?;
+            self.cb = cbs[0];
+            self.created += 1;
+        }
+        self.device.begin_command_buffer(self.cb, &vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+            .map_err(|e| format!("begin: {:?}", e))?;
+        Ok(self.cb)
+    }
+
+    /// 结束记录、提交到 fence 并等待（仅此一次等待）。
+    unsafe fn end_frame_cb(&mut self, cb: vk::CommandBuffer, slot: usize) -> Result<(), String> {
         self.device.end_command_buffer(cb).map_err(|e| format!("end: {:?}", e))?;
-        self.device.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&[cb])], vk::Fence::null())
+        if self.fence[slot] == vk::Fence::null() {
+            self.fence[slot] = self.device.create_fence(&vk::FenceCreateInfo::default(), None)
+                .map_err(|e| format!("fence {:?}", e))?;
+            self.created += 1;
+        }
+        self.device.queue_submit(self.queue,
+            &[vk::SubmitInfo::default().command_buffers(&[cb])], self.fence[slot])
             .map_err(|e| format!("submit: {:?}", e))?;
-        self.device.device_wait_idle().map_err(|e| format!("wait: {:?}", e))?;
-        self.device.free_command_buffers(self.pool, &[cb]);
+        self.device.wait_for_fences(&[self.fence[slot]], true, u64::MAX)
+            .map_err(|e| format!("wait: {:?}", e))?;
+        self.device.reset_fences(&[self.fence[slot]]).map_err(|e| format!("reset fence {:?}", e))?;
         Ok(())
     }
+
 
     unsafe fn buffer(&self, size: u64, usage: vk::BufferUsageFlags, flags: vk::MemoryPropertyFlags) -> Result<(vk::Buffer, vk::DeviceMemory), String> {
         let buf = self.device.create_buffer(&vk::BufferCreateInfo::default().size(size)
@@ -312,7 +345,9 @@ impl Gpu {
         }
         let img = self.scene_img;
         let depth_bytes = (depth_len * 4) as u64;
-        self.one_shot(|cb| {
+        let cb0 = self.begin_frame_cb()?;
+        {
+            let cb = cb0;
             let rng = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR,
                 base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
             let to_dst = vk::ImageMemoryBarrier::default()
@@ -342,7 +377,7 @@ impl Gpu {
                 self.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER,
                     vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[], &[depth_barrier], &[]);
             }
-        })?;
+        }
         let n = w * h;
         if self.cap < n {
             if self.out_buf != vk::Buffer::null() { self.device.destroy_buffer(self.out_buf, None); }
@@ -386,7 +421,8 @@ impl Gpu {
             Some(p) => *p,
             None => return Err(format!("pass {} out of range ({} registered)", pass, self.pipelines.len())),
         };
-        self.one_shot(|cb| {
+        {
+            let cb = cb0;
             self.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
             self.device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, self.pipe_layout, 0, &sets, &[]);
             self.device.cmd_push_constants(cb, self.pipe_layout, vk::ShaderStageFlags::COMPUTE, 0, pcbytes);
@@ -399,7 +435,12 @@ impl Gpu {
                 vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[b], &[]);
             self.device.cmd_copy_buffer(cb, self.out_buf, self.read_buf,
                 &[vk::BufferCopy::default().size((n * 16) as u64)]);
-        })?;
+        }
+        let slot = self.flip;
+        self.end_frame_cb(cb0, slot)?;
+        self.flip = 1 - self.flip;
+        self.pending[slot] = true;
+        self.last_n = n;
         let ptr = self.device.map_memory(self.read_mem, 0, (n * 16) as u64, vk::MemoryMapFlags::empty())
             .map_err(|e| format!("map: {:?}", e))?;
         let floats = std::slice::from_raw_parts(ptr as *const f32, n * 4);
@@ -415,19 +456,29 @@ impl Gpu {
     }
 }
 
+impl Gpu {
+    /// 创建与销毁的句柄差，0 表示没有泄漏。
+    fn live_handles(&self) -> i64 { self.created as i64 - self.destroyed as i64 }
+}
+
 impl Drop for Gpu {
     fn drop(&mut self) {
         unsafe {
             let dev = &self.device;
             // 运行时注册的 pass（热重载）可能不在内置列表里
-            for p in self.pipelines.drain(..) { dev.destroy_pipeline(p, None); }
-            for sh in self.shaders.drain(..) { dev.destroy_shader_module(sh, None); }
+            for p in self.pipelines.drain(..) { dev.destroy_pipeline(p, None); self.destroyed += 1; }
+            for sh in self.shaders.drain(..) { dev.destroy_shader_module(sh, None); self.destroyed += 1; }
+            for f in self.fence { if f != vk::Fence::null() { dev.destroy_fence(f, None); self.destroyed += 1; } }
+            if self.cb != vk::CommandBuffer::null() {
+                dev.free_command_buffers(self.pool, &[self.cb]);
+            }
             for (b, m) in [(self.out_buf, self.out_mem), (self.read_buf, self.read_mem),
+                           (self.read_buf_b, self.read_mem_b),
                            (self.scene_staging, self.scene_staging_mem),
                            (self.depth_buf, self.depth_mem), (self.depth_staging, self.depth_staging_mem),
                            (self.dummy_depth, self.dummy_depth_mem)] {
-                if b != vk::Buffer::null() { dev.destroy_buffer(b, None); }
-                if m != vk::DeviceMemory::null() { dev.free_memory(m, None); }
+                if b != vk::Buffer::null() { dev.destroy_buffer(b, None); self.destroyed += 1; }
+                if m != vk::DeviceMemory::null() { dev.free_memory(m, None); self.destroyed += 1; }
             }
             if self.scene_img != vk::Image::null() { dev.destroy_image(self.scene_img, None); }
             if self.scene_view != vk::ImageView::null() { dev.destroy_image_view(self.scene_view, None); }
@@ -559,6 +610,18 @@ pub extern "system" fn Java_fw_NativeBridge_clearPasses(_env: *mut c_void, _this
             for p in gpu.pipelines.drain(..) { gpu.device.destroy_pipeline(p, None); }
             for s in gpu.shaders.drain(..) { gpu.device.destroy_shader_module(s, None); }
         }
+    }
+}
+
+/// 创建与销毁的 Vulkan 句柄差；0 表示没有泄漏。
+#[no_mangle]
+pub extern "system" fn Java_fw_NativeBridge_liveHandles(
+    _env: *mut c_void, _this: *mut c_void,
+) -> i64 {
+    let guard = GPU.lock().unwrap();
+    match guard.0.as_ref() {
+        Some(g) => g.live_handles() as i64,
+        None => 0,
     }
 }
 

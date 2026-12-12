@@ -59,6 +59,9 @@ public final class NativeBridge {
     /** 原生库中已注册的通道数量（未初始化时为 0）。 */
     public static native int passCount();
 
+    /** 创建与销毁的 Vulkan 句柄差；0 表示没有泄漏。 */
+    public static native long liveHandles();
+
     /** 把用户自行编译的 SPIR-V 计算着色器注册为新通道；返回其索引，失败返回 -1。 */
     public static native int registerPass(ByteBuffer spirv, int size);
 
