@@ -5,7 +5,7 @@ plugins {
 
 group = 'dev.actrt'
 version = '0.1.0'
-base { archivesName = 'actrt' }
+base { archivesName = 'ActiniumRT' }
 
 // 依赖仓库顺序即查询顺序。MCP 映射与 Forge 产物只在官方源上齐全，
 // 把它们放在插件默认的镜像之前，镜像 502 时就不会拖垮整个解析。
@@ -51,6 +51,8 @@ tasks.register('frameworkJar', Jar) {
     // 交付物统一叫 ActiniumRT；后续的效果实现并入同一个文件。
     archiveBaseName = 'ActiniumRT'
     archiveVersion = project.version
+    // 与主构件区分：库形态带 -framework 后缀，主构件是不带后缀的那个
+    archiveClassifier = 'framework'
     destinationDirectory = layout.buildDirectory.dir('libs')
     manifest {
         attributes(
