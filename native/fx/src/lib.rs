@@ -23,6 +23,9 @@ fn log(msg: &str) {
     }
 }
 
+/// 描述符数组的槽位数：binding 0（存储缓冲）与 binding 1（采样纹理）各 4 个。
+const SLOTS: u32 = 4;
+
 struct Gpu {
     /// 在整个实例生命周期内持有 Vulkan loader。
     #[allow(dead_code)]
@@ -81,14 +84,15 @@ struct Gpu {
     /// 当前绑到 binding 2 的加速结构 id。
     bound_accel: u32,
     /// 输入纹理：id -> (image, view, memory, w, h)。给通道传入任意图像。
-    textures: std::collections::HashMap<u32, (vk::Image, vk::ImageView, vk::DeviceMemory, u32, u32)>,
+    textures: std::collections::HashMap<u32,
+        (vk::Image, vk::ImageView, vk::DeviceMemory, u32, u32, vk::Sampler)>,
     /// 当前绑到 binding 1 的纹理 id（0 表示场景色）。
     bound_tex: u32,
+    /// 4 个缓冲槽与 4 个纹理槽当前绑定的资源 id（0 表示默认）。
+    bound_buffers: [u32; SLOTS as usize],
+    bound_textures: [u32; SLOTS as usize],
     /// 通用存储缓冲：id -> (buffer, memory, size)。给通道传入任意数据。
     resources: std::collections::HashMap<u32, (vk::Buffer, vk::DeviceMemory, u64)>,
-    /// 当前绑到 binding 0 与 binding 3 的资源 id（0 表示用默认缓冲）。
-    bound0: u32,
-    bound3: u32,
     /// 加速结构加载器；设备不支持时为 None，框架仍可做纯 compute。
     as_loader: Option<ash::khr::acceleration_structure::Device>,
     /// 是否启用了 ray_query（着色器里可用的前提）。
@@ -216,10 +220,10 @@ impl Gpu {
 
         let binding = [
             vk::DescriptorSetLayoutBinding::default().binding(0)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(SLOTS)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE),
             vk::DescriptorSetLayoutBinding::default().binding(1)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).descriptor_count(SLOTS)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE),
             vk::DescriptorSetLayoutBinding::default().binding(2)
                 .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR).descriptor_count(1)
@@ -231,15 +235,17 @@ impl Gpu {
         let layout = device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding), None)
             .map_err(|e| format!("dsl: {:?}", e))?;
         let sizes = [
-            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(2),
-            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).descriptor_count(1),
+            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(SLOTS + 1),
+            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(SLOTS),
             vk::DescriptorPoolSize::default().ty(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR).descriptor_count(1),
         ];
         let desc_pool = device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None)
             .map_err(|e| format!("dpool: {:?}", e))?;
         let desc_set = device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(desc_pool).set_layouts(&[layout])).map_err(|e| format!("dset: {:?}", e))?[0];
-        let push = vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(32);
+        let push = vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(128);
         let pipe_layout = device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&[layout]).push_constant_ranges(&[push]), None).map_err(|e| format!("pl: {:?}", e))?;
         let mut shaders: Vec<vk::ShaderModule> = Vec::new();
@@ -286,7 +292,8 @@ impl Gpu {
                  accels: std::collections::HashMap::new(), accel_top: std::collections::HashMap::new(),
                  bound_accel: 0,
                  textures: std::collections::HashMap::new(), bound_tex: 0,
-                 resources: std::collections::HashMap::new(), bound0: 0, bound3: 0,
+                 bound_buffers: [0; SLOTS as usize], bound_textures: [0; SLOTS as usize],
+                 resources: std::collections::HashMap::new(),
                  as_loader, ray_query: has_rq,
                  frame_open: false, frame_passes: 0, depth_valid: false, query_pool: vk::QueryPool::null(),
                  pass_us: Vec::new(), pending_passes: [0; 2],
@@ -411,10 +418,43 @@ impl Gpu {
         self.cap = n;
         self.pending = [false; 2];
         // 重建描述符：binding 0 指向新的输出缓冲
-        let info = [vk::DescriptorBufferInfo::default().buffer(ob).range((n * 16) as u64)];
-        let w = [vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(0)
-            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&info)];
-        self.device.update_descriptor_sets(&w, &[]);
+        self.rewrite_all_slots(n)?;
+        Ok(())
+    }
+
+    /// 按当前绑定把 4 个缓冲槽与 4 个纹理槽全部重写一遍。
+    /// 未绑定的槽回落到输出缓冲与场景图，这样着色器里任何槽位都有合法对象。
+    unsafe fn rewrite_all_slots(&mut self, n: usize) -> Result<(), String> {
+        let out_range = (n * 16) as u64;
+        let mut bufs: Vec<vk::DescriptorBufferInfo> = Vec::with_capacity(SLOTS as usize);
+        for slot in 0..SLOTS {
+            let id = self.bound_buffers[slot as usize];
+            let (b, range) = match self.resources.get(&id) {
+                Some((buf, _, size)) if id != 0 => (*buf, *size),
+                _ => (self.out_buf, out_range),
+            };
+            bufs.push(vk::DescriptorBufferInfo::default().buffer(b).range(range));
+        }
+        let mut writes = vec![vk::WriteDescriptorSet::default()
+            .dst_set(self.desc_set).dst_binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&bufs)];
+        let mut imgs: Vec<vk::DescriptorImageInfo> = Vec::with_capacity(SLOTS as usize);
+        for slot in 0..SLOTS {
+            let id = self.bound_textures[slot as usize];
+            let (view, samp) = match self.textures.get(&id) {
+                Some(t) if id != 0 => (t.1, t.5),
+                _ => (self.scene_view, self.scene_sampler),
+            };
+            imgs.push(vk::DescriptorImageInfo::default()
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .image_view(view).sampler(samp));
+        }
+        writes.push(vk::WriteDescriptorSet::default()
+            .dst_set(self.desc_set).dst_binding(1)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&imgs));
+        self.device.update_descriptor_sets(&writes, &[]);
         Ok(())
     }
 
@@ -709,7 +749,7 @@ impl Drop for Gpu {
                     if m != vk::DeviceMemory::null() { dev.free_memory(m, None); self.destroyed += 1; }
                 }
             } else { self.accels.clear(); }
-            for (_, (img, view, mem, _, _)) in self.textures.drain() {
+            for (_, (img, view, mem, _, _, _samp)) in self.textures.drain() {
                 if view != vk::ImageView::null() { dev.destroy_image_view(view, None); self.destroyed += 1; }
                 if img != vk::Image::null() { dev.destroy_image(img, None); self.destroyed += 1; }
                 if mem != vk::DeviceMemory::null() { dev.free_memory(mem, None); self.destroyed += 1; }
@@ -1092,11 +1132,12 @@ pub extern "system" fn Java_actrt_NativeBridge_bindBuffer(
     match g.0.as_mut() {
         Some(gpu) => {
             if id != 0 && !gpu.resources.contains_key(&(id as u32)) { return 6; }
-            match slot {
-                0 => gpu.bound0 = id.max(0) as u32,
-                1 => gpu.bound3 = id.max(0) as u32,
-                _ => return 2,
-            }
+            if slot < 0 || slot as u32 >= SLOTS { return 2; }
+            gpu.bound_buffers[slot as usize] = id.max(0) as u32;
+            // 立即重写描述符：输出尺寸沿用当前容量
+            if gpu.cap == 0 { return 0; }
+            let n = gpu.cap;
+            let _ = unsafe { gpu.rewrite_all_slots(n) };
             0
         }
         None => 5,
@@ -1119,6 +1160,7 @@ pub extern "system" fn Java_actrt_NativeBridge_setOutputFormat(
 #[no_mangle]
 pub extern "system" fn Java_actrt_NativeBridge_createTexture(
     _env: *mut c_void, _this: *mut c_void, id: i32, w: i32, h: i32, format: i32,
+    filter: i32, wrap: i32,
 ) -> i32 {
     if id <= 0 || w <= 0 || h <= 0 { return 2; }
     let vkfmt = match format {
@@ -1159,14 +1201,29 @@ pub extern "system" fn Java_actrt_NativeBridge_createTexture(
                                     base_array_layer: 0, layer_count: 1 }), None);
                             match view {
                                 Ok(view) => {
-                                    if let Some((oi, ov, om, _, _)) = gpu.textures.remove(&(id as u32)) {
+                                    let vkfilter = if filter == 0 { vk::Filter::NEAREST } else { vk::Filter::LINEAR };
+                                    let vkwrap = if wrap == 1 { vk::SamplerAddressMode::REPEAT }
+                                        else { vk::SamplerAddressMode::CLAMP_TO_EDGE };
+                                    let samp = match gpu.device.create_sampler(&vk::SamplerCreateInfo::default()
+                                        .mag_filter(vkfilter).min_filter(vkfilter)
+                                        .address_mode_u(vkwrap).address_mode_v(vkwrap), None) {
+                                        Ok(sp) => sp,
+                                        Err(_) => {
+                                            gpu.device.destroy_image_view(view, None);
+                                            gpu.device.destroy_image(img, None);
+                                            gpu.device.free_memory(mem, None);
+                                            return 3;
+                                        }
+                                    };
+                                    if let Some((oi, ov, om, _, _, os)) = gpu.textures.remove(&(id as u32)) {
                                         gpu.device.destroy_image_view(ov, None);
                                         gpu.device.destroy_image(oi, None);
                                         gpu.device.free_memory(om, None);
-                                        gpu.destroyed += 3;
+                                        gpu.device.destroy_sampler(os, None);
+                                        gpu.destroyed += 4;
                                     }
-                                    gpu.textures.insert(id as u32, (img, view, mem, w as u32, h as u32));
-                                    gpu.created += 3;
+                                    gpu.textures.insert(id as u32, (img, view, mem, w as u32, h as u32, samp));
+                                    gpu.created += 4;
                                     0
                                 }
                                 Err(_) => {
@@ -1253,6 +1310,8 @@ pub extern "system" fn Java_actrt_NativeBridge_bindTexture(
         Some(gpu) => {
             if id != 0 && !gpu.textures.contains_key(&(id as u32)) { return 6; }
             gpu.bound_tex = id.max(0) as u32;
+            gpu.bound_textures[0] = id.max(0) as u32;
+            if gpu.cap > 0 { let n = gpu.cap; let _ = unsafe { gpu.rewrite_all_slots(n) }; }
             0
         }
         None => 5,

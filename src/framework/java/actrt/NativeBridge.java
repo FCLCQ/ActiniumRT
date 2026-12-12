@@ -71,7 +71,7 @@ public final class NativeBridge {
     /** 把字节写入指定缓冲，超出容量的部分忽略。 */
     public static native int uploadBuffer(int id, ByteBuffer data, int size);
 
-    /** 把缓冲绑到通道槽位：0 对应 binding 0，1 对应 binding 3；id 传 0 恢复默认。 */
+    /** 把缓冲绑到 binding 0 的槽位 0..3；id 传 0 恢复默认。 */
     public static native int bindBuffer(int slot, int id);
 
     /** 设备是否启用了加速结构（BLAS/TLAS）。 */
@@ -113,13 +113,17 @@ public final class NativeBridge {
     /** 上一帧各通道的 GPU 微秒，写入 u32 数组；返回实际写入数量。 */
     public static native int passTimings(ByteBuffer outMicros, int count);
 
-    /** 创建输入纹理；format 0 = RGBA8，1 = RGBA16F。 */
-    public static native int createTexture(int id, int width, int height, int format);
+    /**
+     * 创建输入纹理；format 0 = RGBA8、1 = RGBA16F；
+     * filter 0 = 最近邻、1 = 线性；wrap 0 = clamp、1 = repeat。
+     */
+    public static native int createTexture(int id, int width, int height, int format,
+                                           int filter, int wrap);
 
     /** 上传纹理内容（RGBA8 每像素 4 字节，RGBA16F 每像素 8 字节）。 */
     public static native int uploadTexture(int id, ByteBuffer data, int size);
 
-    /** 把纹理接到通道的 binding 1；id 传 0 恢复场景色。 */
+    /** 把纹理接到 binding 1 的槽位 0；id 传 0 恢复场景色。 */
     public static native int bindTexture(int id);
 
     /** dispatch 微秒（从 lastTimings 解包）。 */

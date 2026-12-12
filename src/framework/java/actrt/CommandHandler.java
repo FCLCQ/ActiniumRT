@@ -61,7 +61,7 @@ public final class CommandHandler extends CommandBase {
             t.append(" upload=").append(NativeBridge.uploadBuffer(9001, verts, 3 * 12));
             t.append(" bind=").append(NativeBridge.bindBuffer(0, 9001));
             ByteBuffer tex = ByteBuffer.allocateDirect(2 * 2 * 4);
-            t.append(" tex=").append(NativeBridge.createTexture(9101, 2, 2, 0))
+            t.append(" tex=").append(NativeBridge.createTexture(9101, 2, 2, 0, 1, 0))
              .append('/').append(NativeBridge.uploadTexture(9101, tex, 2 * 2 * 4))
              .append('/').append(NativeBridge.bindTexture(9101));
             if (NativeBridge.hasAccel() == 1) {

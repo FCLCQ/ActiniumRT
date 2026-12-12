@@ -31,7 +31,7 @@
 | `createBuffer(id, size)` | 创建通用存储缓冲，可读写、可从 CPU 上传 |
 | `uploadBuffer(id, ByteBuffer, size)` | 覆盖写入缓冲内容 |
 | `bindBuffer(slot, id)` | 把缓冲接到通道的 binding 0 或 binding 3；0 恢复默认 |
-| `createTexture(id, w, h, format)` | 创建输入纹理，format 0 = RGBA8、1 = RGBA16F |
+| `createTexture(id, w, h, format, filter, wrap)` | 创建输入纹理；format 0 = RGBA8、1 = RGBA16F；filter 0 = 最近邻、1 = 线性；wrap 0 = clamp、1 = repeat |
 | `uploadTexture(id, ByteBuffer, size)` | 上传纹理内容，内部走 staging + 屏障 |
 | `bindTexture(id)` | 把纹理接到 binding 1；0 恢复场景色 |
 | `setOutputFormat(format)` | 0 = RGBA8（每像素 4 字节），1 = RGBA32F（每像素 16 字节原始浮点） |
@@ -47,6 +47,10 @@
 
 `render()` 只提交一次、只等一个 fence；结果延迟一帧交付（帧首用 `vkGetFenceStatus`
 非阻塞检查上一帧），后处理允许这种延迟，因此没有画质代价。
+
+描述符数组：`binding 0` 与 `binding 1` 各有 4 个槽位，`bindBuffer(slot, id)` /
+`bindTexture(slot, id)` 按槽位绑定；未绑定的槽回落到输出缓冲与场景图，着色器里任何槽位都
+有合法对象。推送常量范围 128 字节（当前只写前 32 字节）。
 
 | binding | 用途 |
 |---|---|

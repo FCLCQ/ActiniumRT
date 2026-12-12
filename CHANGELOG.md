@@ -9,7 +9,7 @@
 - Vulkan 设备管理：按支持情况启用加速结构与 ray_query，缺能力时降级为纯 compute
 - 通道：`registerPass` / `clearPasses` / `passCount`，支持运行时热注册
 - 提交：每帧只提交一次、只等一个 fence；读回延迟一帧，帧首用 `vkGetFenceStatus` 非阻塞检查
-- 资源：通用存储缓冲（创建/上传/绑定）、输入纹理（RGBA8 / RGBA16F）
+- 资源：通用存储缓冲与输入纹理各 4 个槽位，按槽位绑定；纹理可选过滤与环绕模式
 - 加速结构：`buildBlas`（三角形汤）与 `buildTlas`（实例缓冲，每项 13 个 float）
 - 输出：RGBA8 或 RGBA32F 浮点直出；`outBytes` 按格式算缓冲大小
 - 诊断：`deviceInfo` 设备与扩展摘要、`lastTimings` 分段耗时、`liveHandles` 泄漏计数
