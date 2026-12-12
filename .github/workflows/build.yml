@@ -44,7 +44,10 @@ jobs:
               assert int.from_bytes(data[18:20], 'little') == 183, p + ' 不是 aarch64'
           print('ok: 两个库都是 aarch64 ELF')
           PY
-      - name: JNI 符号边界
+      - name: JNI 符号边界（仅提示）
+        # 这里比对的是仓库里已提交的 .so；当 Java 侧新增了 native 方法而 CI 还没回写时，
+        # 必然对不上。真正的门禁在 native-build 回写之后执行，这里只打印供排查。
+        continue-on-error: true
         run: |
           sudo apt-get install -y -qq binutils
           python3 scripts/check-jni.py --verbose
