@@ -32,6 +32,18 @@ static VALIDATION_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 static VALIDATION_ENV_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static VALIDATION_LAYER_FOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// 运行时断言：记录违反状态机约定的调用（设备无 validation layer 时的兜底）。
+static CHECK_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static CHECK_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn note_check(msg: &str) {
+    CHECK_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut l) = CHECK_LOG.lock() {
+        if l.len() >= 8 { l.remove(0); }
+        l.push(msg.to_string());
+    }
+}
+
 /// validation layer 的消息（最多保留 32 条），供 validationLog() 读取。
 static VALIDATION_MSGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
@@ -550,7 +562,10 @@ impl Gpu {
     /// 开始一帧：上传场景与深度，打开命令缓冲并记录上传与屏障。
     unsafe fn frame_begin(&mut self, sw: u32, sh: u32, scene: &[u8],
                           depth: Option<&[f32]>, dw: u32, dh: u32) -> Result<(), String> {
-        if self.frame_open { return Err("frame already open".into()); }
+        if self.frame_open {
+            note_check("frame_begin: 上一帧尚未 endFrame");
+            return Err("frame already open".into());
+        }
         self.ensure_scene(sw, sh)?;
         self.ensure_queries()?;
         let depth_len = depth.map(|d| d.len()).unwrap_or(0);
@@ -645,6 +660,7 @@ impl Gpu {
         let pcbytes: &[u8] = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 32);
         let gx = (w as u32 + 7) / 8;
         let gy = (h as u32 + 7) / 8;
+        if gx == 0 || gy == 0 { note_check("dispatch: 工作组为 0"); }
         let sets = [self.desc_set];
         let cb = self.cb_active;
         self.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
@@ -705,6 +721,9 @@ impl Gpu {
 
     /// 取得复用的主命令缓冲并开始记录。
     unsafe fn begin_frame_cb(&mut self, slot: usize) -> Result<vk::CommandBuffer, String> {
+        if self.pending[slot] {
+            note_check("begin_frame: 复用仍处于 pending 的槽位");
+        }
         if self.cb[slot] == vk::CommandBuffer::null() {
             let cbs = self.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default()
                 .command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))
@@ -731,6 +750,13 @@ impl Gpu {
             self.fence[slot] = self.device.create_fence(&vk::FenceCreateInfo::default(), None)
                 .map_err(|e| format!("fence {:?}", e))?;
             self.created += 1;
+        }
+        if self.fence[slot] != vk::Fence::null() && !self.pending[slot] {
+            if let Ok(true) = self.device.get_fence_status(self.fence[slot]) {
+                // 已 signal 却未 reset 就再次提交，属于违反约定
+                note_check("submit: fence 仍是 signaled 状态");
+                self.device.reset_fences(&[self.fence[slot]]).ok();
+            }
         }
         // 复用同一槽位前：上一次提交若还没被消费，先等它完成并回收
         if self.pending[slot] {
@@ -982,6 +1008,17 @@ pub extern "system" fn Java_actrt_NativeBridge_endFrame(
         },
         None => 5,
     }
+}
+
+/// 运行时断言计数与最近消息（设备无 validation layer 时的主要检查手段）。
+#[no_mangle]
+pub extern "system" fn Java_actrt_NativeBridge_checkLog(
+    env: *mut c_void, _this: *mut c_void,
+) -> *mut c_void {
+    let n = CHECK_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    let msgs = CHECK_LOG.lock().map(|l| l.join("; ")).unwrap_or_default();
+    let txt = if n == 0 { "0".to_string() } else { format!("{}: {}", n, msgs) };
+    unsafe { new_string_utf(env, &txt) }
 }
 
 /// 设置校验开关（0/1）。Java 侧在 init 之前调用。

@@ -31,6 +31,18 @@
 [ActiniumRT] command /actrt registered
 ```
 
+## 运行时断言
+
+设备通常不提供 `VK_LAYER_KHRONOS_validation`（实测 Adreno 750：`valEnv=1 valLayer=0`），
+因此框架自带一组状态机断言，违反时计数并记录最近 8 条：
+
+- `frame_begin` 时上一帧未 `endFrame`
+- 复用仍处于 pending 的读回槽位
+- 提交前 fence 仍处于 signaled（未被回收）
+- `dispatch` 工作组为 0
+
+`/actrt fw` 输出里的 `checks=` 就是断言结果，`checks=0` 表示没有违反约定。
+
 ## validation layer
 
 开发期排查设置环境变量后重启游戏即可启用：

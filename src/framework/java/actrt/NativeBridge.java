@@ -113,6 +113,9 @@ public final class NativeBridge {
     /** 设置校验开关；需在 init() 之前调用。 */
     public static native int setValidation(int on);
 
+    /** 运行时断言计数与最近的消息；"0" 表示没有违反状态机约定。 */
+    public static native String checkLog();
+
     /** 是否启用了 validation layer（由 ACTRT_VALIDATION=1 或 -Dactrt.validation=1 开启）。 */
     public static native int validationEnabled();
 
