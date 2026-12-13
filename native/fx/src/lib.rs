@@ -545,6 +545,19 @@ impl Gpu {
             .dst_set(self.desc_set).dst_binding(1)
             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
             .image_info(&imgs));
+
+        // binding 2：加速结构。之前这里漏写了——描述符未写入时着色器拿到的是空结构，
+        // ray_query 因此永远不命中，且不会报错。
+        let mut as_info = vk::WriteDescriptorSetAccelerationStructureKHR::default();
+        if self.bound_accel != 0 {
+            if let Some((accel, _, _, _)) = self.accels.get(&self.bound_accel) {
+                as_info = as_info.acceleration_structures(std::slice::from_ref(accel));
+                writes.push(vk::WriteDescriptorSet::default()
+                    .dst_set(self.desc_set).dst_binding(2)
+                    .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                    .push_next(&mut as_info));
+            }
+        }
         self.device.update_descriptor_sets(&writes, &[]);
         Ok(())
     }
