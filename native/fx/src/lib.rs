@@ -26,6 +26,27 @@ fn log(msg: &str) {
 /// 描述符数组的槽位数：binding 0（存储缓冲）与 binding 1（采样纹理）各 4 个。
 const SLOTS: u32 = 4;
 
+/// validation layer 的消息（最多保留 32 条），供 validationLog() 读取。
+static VALIDATION_MSGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+unsafe extern "system" fn debug_callback_fn(
+    severity: vk::DebugUtilsMessageSeverityFlagsEXT, _types: vk::DebugUtilsMessageTypeFlagsEXT,
+    data: *const vk::DebugUtilsMessengerCallbackDataEXT, _user: *mut c_void,
+) -> vk::Bool32 {
+    if data.is_null() { return vk::FALSE; }
+    let d = &*data;
+    let msg = if d.p_message.is_null() { String::from("(null)") }
+        else { CStr::from_ptr(d.p_message).to_string_lossy().to_string() };
+    let level = if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) { "ERROR" }
+        else if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::WARNING) { "WARN" }
+        else { "INFO" };
+    if let Ok(mut list) = VALIDATION_MSGS.lock() {
+        if list.len() >= 32 { list.remove(0); }
+        list.push(format!("[{}] {}", level, msg));
+    }
+    vk::FALSE
+}
+
 struct Gpu {
     /// 在整个实例生命周期内持有 Vulkan loader。
     #[allow(dead_code)]
@@ -94,6 +115,8 @@ struct Gpu {
     /// 通用存储缓冲：id -> (buffer, memory, size)。给通道传入任意数据。
     resources: std::collections::HashMap<u32, (vk::Buffer, vk::DeviceMemory, u64)>,
     /// 加速结构加载器；设备不支持时为 None，框架仍可做纯 compute。
+    debug_messenger: Option<vk::DebugUtilsMessengerEXT>,
+    validation_on: bool,
     as_loader: Option<ash::khr::acceleration_structure::Device>,
     /// 是否启用了 ray_query（着色器里可用的前提）。
     ray_query: bool,
@@ -141,8 +164,35 @@ impl Gpu {
         let app = vk::ApplicationInfo::default()
             .application_name(CStr::from_bytes_with_nul(b"actrt\0").unwrap())
             .api_version(vk::make_api_version(0, 1, 1, 0));
-        let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)
+        // 开发期校验层：设置 ACTRT_VALIDATION=1 时启用，消息由 validationLog() 取回
+        let want_validation = std::env::var("ACTRT_VALIDATION").map(|v| v == "1").unwrap_or(false);
+        let available_layers = entry.enumerate_instance_layer_properties().unwrap_or_default();
+        let has_validation = available_layers.iter().any(|l| {
+            CStr::from_ptr(l.layer_name.as_ptr()).to_string_lossy() == "VK_LAYER_KHRONOS_validation"
+        });
+        let mut inst_layers: Vec<*const std::os::raw::c_char> = Vec::new();
+        let mut inst_exts2: Vec<*const std::os::raw::c_char> = Vec::new();
+        let validation_on = want_validation && has_validation;
+        if validation_on {
+            inst_layers.push(b"VK_LAYER_KHRONOS_validation\0".as_ptr() as *const _);
+            inst_exts2.push(ash::ext::debug_utils::NAME.as_ptr());
+        }
+        let mut ici = vk::InstanceCreateInfo::default().application_info(&app);
+        if validation_on {
+            ici = ici.enabled_layer_names(&inst_layers).enabled_extension_names(&inst_exts2);
+        }
+        let instance = entry.create_instance(&ici, None)
             .map_err(|e| format!("instance: {:?}", e))?;
+        let debug_messenger = if validation_on {
+            let du = ash::ext::debug_utils::Instance::new(&entry, &instance);
+            du.create_debug_utils_messenger(&vk::DebugUtilsMessengerCreateInfoEXT::default()
+                .message_severity(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
+                    | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING)
+                .message_type(vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
+                    | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
+                    | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE)
+                .pfn_user_callback(Some(debug_callback_fn)), None).ok()
+        } else { None };
         let physs = instance.enumerate_physical_devices().map_err(|e| format!("phys: {:?}", e))?;
         let phys = *physs.first().ok_or("no vulkan device")?;
         let props = instance.get_physical_device_properties(phys);
@@ -296,6 +346,7 @@ impl Gpu {
                  textures: std::collections::HashMap::new(), bound_tex: 0,
                  bound_buffers: [0; SLOTS as usize], bound_textures: [0; SLOTS as usize],
                  resources: std::collections::HashMap::new(),
+                 debug_messenger, validation_on,
                  as_loader, ray_query: has_rq,
                  frame_open: false, frame_passes: 0, depth_valid: false, query_pool: vk::QueryPool::null(),
                  pass_us: Vec::new(), pending_passes: [0; 2],
@@ -346,7 +397,21 @@ impl Gpu {
 
     /// 帧首：把上一帧的 fence 收掉，并把其结果转成可读的字节。
     /// 返回 false 表示这一帧没有已完成的结果（首帧或仍在使用中）。
-    /// 直接读取指定槽位的结果（同步路径）。
+    /// 非阻塞读取指定槽位的结果；fence 未就绪时返回 false。
+    unsafe fn try_collect(&mut self, slot: usize, out: &mut [u8], n: usize) -> bool {
+        if !self.pending[slot] || self.last_n != n { return false; }
+        if self.fence[slot] == vk::Fence::null() { return false; }
+        match self.device.get_fence_status(self.fence[slot]) {
+            Ok(true) => {}
+            _ => return false,
+        }
+        self.device.reset_fences(&[self.fence[slot]]).ok();
+        self.read_slot(slot, out, n);
+        self.pending[slot] = false;
+        true
+    }
+
+    /// 直接读取指定槽位的结果。
     unsafe fn read_slot(&mut self, slot: usize, out: &mut [u8], n: usize) {
         let (src_mem, base) = if slot == 0 {
             (self.read_mem, 0u32)
@@ -593,8 +658,11 @@ impl Gpu {
         self.frame_open = false;
         self.last_dispatch_us = 0;
         self.last_readback_us = 0;
-        // 同步读回本帧结果：提交已在 end_frame_cb 内确认完成
-        self.read_slot(slot, out, n);
+        // 延迟读回：翻转后的 flip 指向上一次提交的槽位，消费它
+        let prev = self.flip;
+        if !self.try_collect(prev, out, n) {
+            // 上一帧尚未完成：本次不覆盖调用方缓冲，保留其已有内容
+        }
         Ok(())
     }
 
@@ -641,13 +709,16 @@ impl Gpu {
                 .map_err(|e| format!("fence {:?}", e))?;
             self.created += 1;
         }
+        // 复用同一槽位前：上一次提交若还没被消费，先等它完成并回收
+        if self.pending[slot] {
+            self.device.wait_for_fences(&[self.fence[slot]], true, 5_000_000_000)
+                .map_err(|e| format!("fence wait: {:?}", e))?;
+            self.device.reset_fences(&[self.fence[slot]]).ok();
+            self.pending[slot] = false;
+        }
         self.device.queue_submit(self.queue,
             &[vk::SubmitInfo::default().command_buffers(&[cb])], self.fence[slot])
             .map_err(|e| format!("submit: {:?}", e))?;
-        // 同步等待：先确认提交真的执行完。延迟读回等问题定性后再恢复。
-        self.device.wait_for_fences(&[self.fence[slot]], true, 2_000_000_000)
-            .map_err(|e| format!("fence wait: {:?}", e))?;
-        self.device.reset_fences(&[self.fence[slot]]).ok();
         Ok(())
     }
 
@@ -746,6 +817,11 @@ impl Drop for Gpu {
         unsafe {
             let dev = &self.device;
             // 运行时注册的 pass（热重载）可能不在内置列表里
+            if let Some(m) = self.debug_messenger {
+                let du = ash::ext::debug_utils::Instance::new(&self.entry, &self.instance);
+                du.destroy_debug_utils_messenger(m, None);
+                self.destroyed += 1;
+            }
             if let Some(loader) = &self.as_loader {
                 for (_, (a, b, m, _)) in self.accels.drain() {
                     if a != vk::AccelerationStructureKHR::null() {
@@ -876,6 +952,24 @@ pub extern "system" fn Java_actrt_NativeBridge_endFrame(
         },
         None => 5,
     }
+}
+
+/// 是否启用了 validation layer。
+#[no_mangle]
+pub extern "system" fn Java_actrt_NativeBridge_validationEnabled(
+    _env: *mut c_void, _this: *mut c_void,
+) -> i32 {
+    let g = GPU.lock().unwrap();
+    match g.0.as_ref() { Some(gpu) => gpu.validation_on as i32, None => 0 }
+}
+
+/// 最近若干条 validation 消息，换行分隔。
+#[no_mangle]
+pub extern "system" fn Java_actrt_NativeBridge_validationLog(
+    env: *mut c_void, _this: *mut c_void,
+) -> *mut c_void {
+    let text = VALIDATION_MSGS.lock().map(|m| m.join("\n")).unwrap_or_default();
+    unsafe { new_string_utf(env, &text) }
 }
 
 /// 读回链路状态：pending 标记、last_n、两个 fence 的状态、计时缓冲前两项。

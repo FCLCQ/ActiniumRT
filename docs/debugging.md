@@ -31,6 +31,21 @@
 [ActiniumRT] command /actrt registered
 ```
 
+## validation layer
+
+开发期排查设置环境变量后重启游戏即可启用：
+
+```
+ACTRT_VALIDATION=1
+```
+
+启用后实例创建时加载 `VK_LAYER_KHRONOS_validation`，消息收集到环形缓冲（最多 32 条），
+由 `validationEnabled()` 与 `validationLog()` 取回。`/actrt fw` 的输出会附上 `val=1`
+以及最近的 validation 消息。
+
+这一层能直接指出同步、布局与描述符错误——框架早期那四个状态生命周期问题，
+在这个模式下会由驱动直接报出来，不用靠自检逐项试。
+
 ## 与 Actinium 调试栈对接
 
 `deviceInfo()` 输出的格式与 Actinium 侧的设备描述一致，便于把两边日志对齐比较。

@@ -93,16 +93,22 @@ public final class CommandHandler extends CommandBase {
             ByteBuffer scene = ByteBuffer.allocateDirect(fw * fh * 4);
             ByteBuffer outBuf = ByteBuffer.allocateDirect(fw * fh * 4);
             ByteBuffer timings = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.nativeOrder());
+            // 延迟读回：第一帧只提交，第二帧才消费第一帧的结果
             int b = NativeBridge.beginFrame(fw, fh, scene, null, 0, 0);
             int r1 = NativeBridge.framePass(0, fw, fh, 0.0f);
             int r2 = NativeBridge.framePass(1, fw, fh, 0.0f);
             int e = NativeBridge.endFrame(fw, fh, outBuf);
+            b |= NativeBridge.beginFrame(fw, fh, scene, null, 0, 0);
+            r1 |= NativeBridge.framePass(0, fw, fh, 0.0f);
+            r2 |= NativeBridge.framePass(1, fw, fh, 0.0f);
+            e |= NativeBridge.endFrame(fw, fh, outBuf);
             int n = NativeBridge.passTimings(timings, 8);
             t.append(" frame=").append(b).append('/').append(r1).append('/')
              .append(r2).append('/').append(e)
              .append(" gpuUs=").append(n > 0 ? timings.getInt(0) : -1)
              .append(" outSum=").append(outSum(outBuf))
-             .append(" rb=").append(NativeBridge.readbackDebug());
+             .append(" rb=").append(NativeBridge.readbackDebug())
+             .append(" val=").append(NativeBridge.validationEnabled());
             // 槽位测试放在帧测试之后：槽 0 必须指向输出缓冲，否则着色器写到别处
             int slotsOk = 0;
             for (int slot = 1; slot < 4; slot++) {
