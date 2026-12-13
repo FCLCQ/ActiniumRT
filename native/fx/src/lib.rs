@@ -346,61 +346,50 @@ impl Gpu {
 
     /// 帧首：把上一帧的 fence 收掉，并把其结果转成可读的字节。
     /// 返回 false 表示这一帧没有已完成的结果（首帧或仍在使用中）。
-    /// 读取指定槽位那一帧的结果。
-    /// 注意：调用时 self.flip 已经切到下一帧，所以槽位必须由调用方显式给出，
-    /// 不能在这里用 self.flip 反推——否则会去读刚提交、尚未完成的那一帧。
-    unsafe fn collect_previous(&mut self, prev: usize, out: &mut [u8], n: usize) -> bool {
-        if !self.pending[prev] || self.last_n != n { return false; }
-        if self.fence[prev] == vk::Fence::null() { return false; }
-        match self.device.get_fence_status(self.fence[prev]) {
-            Ok(true) => {}
-            _ => return false,        // 尚未完成：本帧不取结果，避免阻塞
-        }
-        self.device.reset_fences(&[self.fence[prev]]).ok();
-        if self.query_pool != vk::QueryPool::null() && self.pending_passes[prev] > 0 {
-            let count = (self.pending_passes[prev] * 2) as usize;
-            let base = (prev as u32) * 32;
-            let mut buf = vec![0u64; count];
-            // WAIT 保证拿到已完成的查询；fence 已 signal，这里不会长时间阻塞
-            if self.device.get_query_pool_results(self.query_pool, base, &mut buf,
-                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT).is_ok() {
-                let period = self.instance.get_physical_device_properties(self.phys)
-                    .limits.timestamp_period.max(1.0);
-                let mut us = Vec::with_capacity(self.pending_passes[prev] as usize);
-                let mut i = 0;
-                while i + 1 < count {
-                    let d = buf[i + 1].saturating_sub(buf[i]) as f64 * period as f64 / 1000.0;
-                    us.push(d as u32);
-                    i += 2;
-                }
-                self.pass_us = us;
-            }
-        }
-        self.pending_passes[prev] = 0;
-        let src = if prev == 0 { self.read_buf } else { self.read_buf_b };
-        let src_mem = if prev == 0 { self.read_mem } else { self.read_mem_b };
-        if src == vk::Buffer::null() { return false; }
+    /// 直接读取指定槽位的结果（同步路径）。
+    unsafe fn read_slot(&mut self, slot: usize, out: &mut [u8], n: usize) {
+        let (src_mem, base) = if slot == 0 {
+            (self.read_mem, 0u32)
+        } else {
+            (self.read_mem_b, 32u32)
+        };
         let bytes = (n * 16) as u64;
+        if src_mem == vk::DeviceMemory::null() { return; }
         if let Ok(ptr) = self.device.map_memory(src_mem, 0, bytes, vk::MemoryMapFlags::empty()) {
             let floats = std::slice::from_raw_parts(ptr as *const f32, n * 4);
-            if self.out_format == 1 {
-                // 原始浮点直出：调用方拿到的是每像素 4 个 float，不经过 8 位量化
-                std::ptr::copy_nonoverlapping(ptr as *const u8, out.as_mut_ptr(), (n * 16) as usize);
-                self.device.unmap_memory(src_mem);
-                self.pending[prev] = false;
-                return true;
-            }
             for i in 0..n {
-                out[i*4]     = (floats[i*4].clamp(0.0, 1.0) * 255.0) as u8;
-                out[i*4 + 1] = (floats[i*4 + 1].clamp(0.0, 1.0) * 255.0) as u8;
-                out[i*4 + 2] = (floats[i*4 + 2].clamp(0.0, 1.0) * 255.0) as u8;
-                out[i*4 + 3] = (floats[i*4 + 3].clamp(0.0, 1.0) * 255.0) as u8;
+                if self.out_format == 1 {
+                    break;
+                }
+                out[i * 4] = (floats[i * 4].clamp(0.0, 1.0) * 255.0) as u8;
+                out[i * 4 + 1] = (floats[i * 4 + 1].clamp(0.0, 1.0) * 255.0) as u8;
+                out[i * 4 + 2] = (floats[i * 4 + 2].clamp(0.0, 1.0) * 255.0) as u8;
+                out[i * 4 + 3] = (floats[i * 4 + 3].clamp(0.0, 1.0) * 255.0) as u8;
+            }
+            if self.out_format == 1 {
+                std::ptr::copy_nonoverlapping(ptr as *const u8, out.as_mut_ptr(), (n * 16) as usize);
             }
             self.device.unmap_memory(src_mem);
         }
-        self.pending[prev] = false;
-        true
+        let passes = self.pending_passes[slot].max(1) as usize;
+        let count = passes * 2;
+        let mut buf = vec![0u64; count];
+        if self.query_pool != vk::QueryPool::null()
+            && self.device.get_query_pool_results(self.query_pool, base, &mut buf,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT).is_ok() {
+            let period = self.instance.get_physical_device_properties(self.phys)
+                .limits.timestamp_period.max(1.0);
+            let mut us = Vec::with_capacity(passes);
+            let mut i = 0;
+            while i + 1 < count {
+                let d = buf[i + 1].saturating_sub(buf[i]) as f64 * period as f64 / 1000.0;
+                us.push(d as u32);
+                i += 2;
+            }
+            self.pass_us = us;
+        }
     }
+
 
     /// 确保输出与读回缓冲能容纳 n 个像素（双套读回）。
     unsafe fn ensure_out(&mut self, n: usize) -> Result<(), String> {
@@ -604,9 +593,8 @@ impl Gpu {
         self.frame_open = false;
         self.last_dispatch_us = 0;
         self.last_readback_us = 0;
-        // 翻转之后的 flip 正好指向上一次提交的槽位
-        let prev = self.flip;
-        self.collect_previous(prev, out, n);
+        // 同步读回本帧结果：提交已在 end_frame_cb 内确认完成
+        self.read_slot(slot, out, n);
         Ok(())
     }
 
@@ -636,6 +624,8 @@ impl Gpu {
             self.cb = cbs[0];
             self.created += 1;
         }
+        self.device.reset_command_buffer(self.cb, vk::CommandBufferResetFlags::empty())
+            .map_err(|e| format!("reset cb: {:?}", e))?;
         self.device.begin_command_buffer(self.cb, &vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
             .map_err(|e| format!("begin: {:?}", e))?;
@@ -654,6 +644,10 @@ impl Gpu {
         self.device.queue_submit(self.queue,
             &[vk::SubmitInfo::default().command_buffers(&[cb])], self.fence[slot])
             .map_err(|e| format!("submit: {:?}", e))?;
+        // 同步等待：先确认提交真的执行完。延迟读回等问题定性后再恢复。
+        self.device.wait_for_fences(&[self.fence[slot]], true, 2_000_000_000)
+            .map_err(|e| format!("fence wait: {:?}", e))?;
+        self.device.reset_fences(&[self.fence[slot]]).ok();
         Ok(())
     }
 
