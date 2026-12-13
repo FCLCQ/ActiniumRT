@@ -334,10 +334,11 @@ impl Gpu {
         // 编译和磁盘缓存共用同一个 cache 实例：每个 pass 新建 cache 会让保存的
         // 文件失去意义（它从未记录过已编译的 PSO）。
         let cache = Self::load_cache(&device);
-        let blobs: [&[u8]; 3] = [
+        let blobs: [&[u8]; 4] = [
             include_bytes!("../shaders/effect.spv"),
             include_bytes!("../shaders/pass_vignette.spv"),
             include_bytes!("../shaders/debug_probe.spv"),
+            include_bytes!("../shaders/shadow_probe.spv"),
         ];
         for i in 0..blobs.len() {
             let mut spv = std::io::Cursor::new(blobs[i]);

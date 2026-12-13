@@ -39,6 +39,91 @@ public final class ProjectionInfo {
     }
 
     /** 把窗口空间深度（范围 [0,1]）换算成线性视距。 */
+    /**
+     * 当前相机-世界变换的逆视图投影矩阵（列主序 16 个 float）。
+     * 视图矩阵取自 GL 的模型视图（Actinium 工作在相机相对空间），
+     * 平移列用眼睛位置重建，使反投影结果落在世界坐标。
+     *
+     * @return 16 个 float，或 null 表示矩阵不可用
+     */
+    public static float[] inverseViewProjection() {
+        try {
+            float[] mvArr = new float[16];
+            float[] prArr = new float[16];
+            // 编译期类路径里的 GL11 是 Actinium 的替身，重载集合与 LWJGL 原版不同，
+            // 这里用反射按运行时实际存在的方法取矩阵。
+            Class<?> gl = Class.forName("org.lwjgl.opengl.GL11");
+            java.lang.reflect.Method getFloat = null;
+            for (java.lang.reflect.Method m : gl.getMethods()) {
+                if (m.getName().equals("glGetFloat") && m.getParameterCount() == 2
+                        && m.getParameterTypes()[0] == int.class) {
+                    getFloat = m;
+                    break;
+                }
+            }
+            if (getFloat == null) return null;
+            getFloat.invoke(null, org.lwjgl.opengl.GL11.GL_MODELVIEW_MATRIX, mvArr);
+            getFloat.invoke(null, org.lwjgl.opengl.GL11.GL_PROJECTION_MATRIX, prArr);
+            net.minecraft.client.Minecraft mc = net.minecraft.client.Minecraft.getMinecraft();
+            if (mc.getRenderViewEntity() == null) return null;
+            net.minecraft.util.math.Vec3d eye = mc.getRenderViewEntity()
+                    .getPositionEyes(mc.getRenderPartialTicks());
+            float[] v = mvArr;
+            // 相机相对渲染：只带旋转，平移列用绝对眼睛位置重建
+            v[12] = (float) -(v[0] * eye.x + v[4] * eye.y + v[8] * eye.z);
+            v[13] = (float) -(v[1] * eye.x + v[5] * eye.y + v[9] * eye.z);
+            v[14] = (float) -(v[2] * eye.x + v[6] * eye.y + v[10] * eye.z);
+            float[] p = prArr;
+            float[] vp = mul(p, v);
+            return invert(vp);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static float[] mul(float[] a, float[] b) {
+        float[] r = new float[16];
+        for (int c = 0; c < 4; c++) {
+            for (int row = 0; row < 4; row++) {
+                float s = 0f;
+                for (int k = 0; k < 4; k++) s += a[k * 4 + row] * b[c * 4 + k];
+                r[c * 4 + row] = s;
+            }
+        }
+        return r;
+    }
+
+    private static float[] invert(float[] m) {
+        float[] inv = new float[16];
+        float[] a = m.clone();
+        for (int i = 0; i < 4; i++) inv[i * 4 + i] = 1f;
+        for (int col = 0; col < 4; col++) {
+            int pivot = col;
+            for (int r = col + 1; r < 4; r++) {
+                if (Math.abs(a[col * 4 + r]) > Math.abs(a[col * 4 + pivot])) pivot = r;
+            }
+            if (Math.abs(a[col * 4 + pivot]) < 1e-9f) return null;
+            if (pivot != col) {
+                for (int k = 0; k < 4; k++) {
+                    float t = a[k * 4 + col]; a[k * 4 + col] = a[k * 4 + pivot]; a[k * 4 + pivot] = t;
+                    t = inv[k * 4 + col]; inv[k * 4 + col] = inv[k * 4 + pivot]; inv[k * 4 + pivot] = t;
+                }
+            }
+            float d = a[col * 4 + col];
+            for (int k = 0; k < 4; k++) { a[k * 4 + col] /= d; inv[k * 4 + col] /= d; }
+            for (int r = 0; r < 4; r++) {
+                if (r == col) continue;
+                float f = a[col * 4 + r];
+                if (f == 0f) continue;
+                for (int k = 0; k < 4; k++) {
+                    a[k * 4 + r] -= f * a[k * 4 + col];
+                    inv[k * 4 + r] -= f * inv[k * 4 + col];
+                }
+            }
+        }
+        return inv;
+    }
+
     public static float linearize(float depth) {
         float n = near;
         float f = far;

@@ -1,0 +1,64 @@
+#version 460 core
+// 阴影探针：对每个输出像素从相机发射主射线打到场景，再向太阳方向发射一条阴影射线。
+// 用于验证"加速结构 → ray_query → 结果回读"整条链路，不参与正式渲染。
+#extension GL_EXT_ray_query : enable
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0, std430) buffer Slots { vec4 v[]; } slots[4];
+layout(binding = 2) uniform accelerationStructureEXT scene;
+// 槽 1：相机与光照参数（24 个 float，按 vec4 读）
+//   [0..15] inverse(VP)（列主序）  [16..18] 眼睛位置（世界）  [19..21] 太阳方向  [22] 最大距离  [23] 保留
+
+
+layout(push_constant) uniform PC {
+    ivec4 size;
+    float time;
+    int depthValid;
+    int depthW;
+    int depthH;
+    int pad;
+} pc;
+
+vec3 worldFromDepth(ivec2 p) {
+    vec2 uv = (vec2(p) + 0.5) / vec2(pc.size.xy);
+    // 屏幕点 → NDC → 世界方向（用眼睛位置加射线参数化，深度由调用方按需替换）
+    vec4 ndc = vec4(uv * 2.0 - 1.0, 0.5, 1.0);
+    mat4 invVP = mat4(slots[1].v[0], slots[1].v[1], slots[1].v[2], slots[1].v[3]);
+    vec4 w = invVP * ndc;
+    return w.xyz / max(w.w, 1e-6);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.size.x || p.y >= pc.size.y) return;
+
+    // 打包约定：v[0..3]=invVP，v[4].xyz=眼睛、v[4].w=最大距离，v[5].xyz=太阳方向
+    vec3 eye = slots[1].v[4].xyz;
+    vec3 sun = normalize(slots[1].v[5].xyz);
+    float far = slots[1].v[4].w > 0.0 ? slots[1].v[4].w : 100.0;
+
+    vec3 target = worldFromDepth(p);
+    vec3 dir = normalize(target - eye);
+
+    // 主射线：找最近的可见表面
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, scene, gl_RayFlagsOpaqueEXT, 0xFF, eye, 0.05, dir, far);
+    while (rayQueryProceedEXT(rq)) { rayQueryConfirmIntersectionEXT(rq); }
+
+    float vis = 1.0;
+    bool hit = rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+    if (hit) {
+        vec3 pos = rayQueryGetIntersectionTEXT(rq, true) * dir + eye;
+        rayQueryEXT sq;
+        rayQueryInitializeEXT(sq, scene, gl_RayFlagsOpaqueEXT, 0xFF, pos + sun * 0.02, 0.02, sun, 60.0);
+        while (rayQueryProceedEXT(sq)) { rayQueryConfirmIntersectionEXT(sq); }
+        if (rayQueryGetIntersectionTypeEXT(sq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+            vis = 0.0;   // 被遮挡
+        }
+    } else {
+        vis = -1.0;      // 天空：没有命中，单独标记，便于统计
+    }
+
+    slots[0].v[p.y * pc.size.x + p.x] = vec4(vis, 0.0, 0.0, 1.0);
+}

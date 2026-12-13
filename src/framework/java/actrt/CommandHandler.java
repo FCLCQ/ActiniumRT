@@ -31,6 +31,12 @@ public final class CommandHandler extends CommandBase {
     @Override
     public void execute(net.minecraft.server.MinecraftServer server, ICommandSender sender,
                         String[] args) throws CommandException {
+        if (args.length > 0 && "shadow".equalsIgnoreCase(args[0])) {
+            String r = runShadowProbe();
+            sender.sendMessage(new TextComponentString(r));
+            System.out.println("[actrt] " + r);
+            return;
+        }
         if (args.length > 0 && "normal".equalsIgnoreCase(args[0])) {
             int index = 1;
             try { if (args.length > 1) index = Integer.parseInt(args[1]); } catch (Throwable ignored) { }
@@ -97,6 +103,17 @@ public final class CommandHandler extends CommandBase {
             org.lwjgl.opengl.GL11.glBindTexture(org.lwjgl.opengl.GL11.GL_TEXTURE_2D, prevTex);
             org.lwjgl.opengl.GL13.glActiveTexture(prevUnit);
         }
+    }
+
+    /** 取当前相机矩阵与眼睛位置，跑一次阴影探针。 */
+    private static String runShadowProbe() {
+        net.minecraft.client.Minecraft mc = net.minecraft.client.Minecraft.getMinecraft();
+        if (mc.getRenderViewEntity() == null) return "没有可用的相机实体";
+        net.minecraft.util.math.Vec3d eye = mc.getRenderViewEntity()
+                .getPositionEyes(mc.getRenderPartialTicks());
+        float[] invVP = ProjectionInfo.inverseViewProjection();
+        if (invVP == null) return "相机矩阵不可用（Iris 管线未活动？）";
+        return RtShadow.probe(eye.x, eye.y, eye.z, invVP);
     }
 
     private String selfTest() {
