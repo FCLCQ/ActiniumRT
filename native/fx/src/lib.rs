@@ -1852,6 +1852,11 @@ pub extern "system" fn Java_actrt_NativeBridge_buildTlas(
             }
             gpu.accels.insert(id as u32, (accel, ab, am, addr));
             gpu.accel_top.insert(id as u32, true);
+            // 如果这个 id 正被绑定，重建后要立刻把新句柄写回描述符
+            if gpu.bound_accel == id as u32 && gpu.cap > 0 {
+                let n = gpu.cap;
+                let _ = gpu.rewrite_all_slots(n);
+            }
             gpu.created += 3;
             let _ = env;
             0
@@ -1870,6 +1875,12 @@ pub extern "system" fn Java_actrt_NativeBridge_bindAccel(
         Some(gpu) => {
             if id != 0 && !gpu.accels.contains_key(&(id as u32)) { return 6; }
             gpu.bound_accel = id.max(0) as u32;
+            // 必须立即重写描述符：重建加速结构会销毁旧句柄，
+            // 描述符如果还指向旧句柄，着色器拿到的是已销毁对象，射线全部落空。
+            if gpu.cap > 0 {
+                let n = gpu.cap;
+                let _ = unsafe { gpu.rewrite_all_slots(n) };
+            }
             0
         }
         None => 5,
