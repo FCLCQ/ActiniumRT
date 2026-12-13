@@ -59,10 +59,11 @@ public final class DepthAccess {
     }
 
     /**
-     * 当前 Iris 的 colortex1 纹理 id——兼容包把世界空间法线写在这里。
-     * 兼容包未加载、或该附件不存在时返回 0。
+     * 当前 Iris 的 colortex{index} 纹理 id。索引 1 是兼容包写入的世界空间法线；
+     * 索引 0 是颜色，可用于对照验证读回路径本身是否正常。
      */
-    public static int irisNormalTexture() {
+    /** 任意 colortex 索引的纹理 id；不存在时返回 0。 */
+    public static int irisColorTexture(int index) {
         if (!resolved) resolve();
         if (failed || getRenderTargetByIndex == null) return 0;
         try {
@@ -74,7 +75,7 @@ public final class DepthAccess {
             }
             Object targets = getRenderTargets.invoke(pipe);
             if (targets == null) return 0;
-            Object rt = getRenderTargetByIndex.invoke(targets, 1);
+            Object rt = getRenderTargetByIndex.invoke(targets, index);
             if (rt == null) return 0;
             Method m = MAIN_TEXTURE.get(rt.getClass());
             if (m == null) {
@@ -88,6 +89,9 @@ public final class DepthAccess {
             return 0;
         }
     }
+
+    /** colortex1：兼容包写入的世界空间法线。 */
+    public static int irisNormalTexture() { return irisColorTexture(1); }
 
     private static int textureId(Object target) {
         if (target == null) return 0;

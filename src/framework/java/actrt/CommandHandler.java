@@ -32,7 +32,9 @@ public final class CommandHandler extends CommandBase {
     public void execute(net.minecraft.server.MinecraftServer server, ICommandSender sender,
                         String[] args) throws CommandException {
         if (args.length > 0 && "normal".equalsIgnoreCase(args[0])) {
-            String r = probeNormal();
+            int index = 1;
+            try { if (args.length > 1) index = Integer.parseInt(args[1]); } catch (Throwable ignored) { }
+            String r = probeAttachment(index);
             sender.sendMessage(new TextComponentString(r));
             System.out.println("[actrt] " + r);
             return;
@@ -67,8 +69,8 @@ public final class CommandHandler extends CommandBase {
      * 而且它内部走的是"挂 FBO + readPixels"，一次必须读满整张图，所以这里用
      * RGBA + UNSIGNED_BYTE 读（每像素 4 字节），精度 1/255 对方向校验足够。
      */
-    private static String probeNormal() {
-        int tex = DepthAccess.irisNormalTexture();
+    private static String probeAttachment(int index) {
+        int tex = DepthAccess.irisColorTexture(index);
         if (tex <= 0) return "法线纹理不可用（Iris 管线未活动或兼容包未加载）";
         int prevTex = org.lwjgl.opengl.GL11.glGetInteger(org.lwjgl.opengl.GL11.GL_TEXTURE_BINDING_2D);
         int prevUnit = org.lwjgl.opengl.GL11.glGetInteger(org.lwjgl.opengl.GL13.GL_ACTIVE_TEXTURE);
@@ -85,11 +87,10 @@ public final class CommandHandler extends CommandBase {
                     org.lwjgl.opengl.GL11.GL_RGBA, org.lwjgl.opengl.GL11.GL_UNSIGNED_BYTE, buf);
             int cx = w / 2, cy = h / 2;
             int i = (cy * w + cx) * 4;
-            float r = (buf.get(i) & 0xFF) / 127.5f - 1f;
-            float g = (buf.get(i + 1) & 0xFF) / 127.5f - 1f;
-            float b = (buf.get(i + 2) & 0xFF) / 127.5f - 1f;
-            return String.format("法线中心 tex=%d 尺寸=%dx%d 原始=(%d,%d,%d) 解码=(%.2f,%.2f,%.2f)",
-                    tex, w, h, buf.get(i) & 0xFF, buf.get(i + 1) & 0xFF, buf.get(i + 2) & 0xFF, r, g, b);
+            int r0 = buf.get(i) & 0xFF, g0 = buf.get(i + 1) & 0xFF, b0 = buf.get(i + 2) & 0xFF;
+            return String.format("附件%d tex=%d 尺寸=%dx%d 原始=(%d,%d,%d) 法线解码=(%.2f,%.2f,%.2f)",
+                    index, tex, w, h, r0, g0, b0,
+                    r0 / 127.5f - 1f, g0 / 127.5f - 1f, b0 / 127.5f - 1f);
         } catch (Throwable t) {
             return "法线探针失败: " + t;
         } finally {
