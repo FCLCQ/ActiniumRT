@@ -8,7 +8,7 @@
 
 ```
 自检: buffer=0 upload=0 bind=0 tex=0/0/0 tex2=0/0/0 blas=0 inst=0/0 tlas=0
-      bindAs=0 frame=0/0/0/0 gpuUs=11 outSum=64 wait=0 us=[11,2] slots=3 live=29
+      bindAs=0 frame=0/0/0/0 gpuUs=6 outSum=64 wait=0 us=[6,2] val=0 checks=0 slots=3 live=29
 ```
 
 | 链路 | 判据 |
@@ -20,6 +20,10 @@
 | GPU 计时 | 两个通道各 11 μs 与 2 μs，`us=[11,2]` 与 `gpuUs` 一致 |
 | 回读 | `outSum=64`（8×8 像素的 alpha 通道），`wait=0` 表示延迟读回取到了上一帧结果 |
 | 泄漏 | 初始化后 `live0=0`；自检结束的存活句柄与保留资源数量一致 |
+| 断言 | `checks=0`，四类状态机检查（帧嵌套、槽位复用、fence 状态、工作组为 0）均未触发 |
+
+设备不提供 `VK_LAYER_KHRONOS_validation`（实测 `valEnv=1 valLayer=0`），因此校验层
+在安卓上不可用，框架改以自带断言兜底，详见 `docs/debugging.md`。
 
 ## 修复记录
 
