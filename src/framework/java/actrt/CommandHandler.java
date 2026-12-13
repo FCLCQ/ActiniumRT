@@ -68,7 +68,7 @@ public final class CommandHandler extends CommandBase {
             StringBuilder t = new StringBuilder("自检: ");
             t.append("buffer=").append(NativeBridge.createBuffer(9001, 3 * 12));
             t.append(" upload=").append(NativeBridge.uploadBuffer(9001, verts, 3 * 12));
-            t.append(" bind=").append(NativeBridge.bindBuffer(0, 9001));
+            t.append(" bind=").append(NativeBridge.bindBuffer(3, 9001));
             ByteBuffer tex = ByteBuffer.allocateDirect(2 * 2 * 4);
             t.append(" tex=").append(NativeBridge.createTexture(9101, 2, 2, 0, 1, 0))
              .append('/').append(NativeBridge.uploadTexture(9101, tex, 2 * 2 * 4))
@@ -77,13 +77,6 @@ public final class CommandHandler extends CommandBase {
             t.append(" tex2=").append(NativeBridge.createTexture(9102, 2, 2, 0, 0, 1))
              .append('/').append(NativeBridge.uploadTexture(9102, tex, 2 * 2 * 4))
              .append('/').append(NativeBridge.bindTexture(1, 9102));
-            // 四个缓冲槽全部绑上
-            int slotsOk = 0;
-            for (int slot = 0; slot < 4; slot++) {
-                if (NativeBridge.createBuffer(9010 + slot, 256) == 0
-                        && NativeBridge.bindBuffer(slot, 9010 + slot) == 0) slotsOk++;
-            }
-            t.append(" slots=").append(slotsOk);
             if (NativeBridge.hasAccel() == 1) {
                 t.append(" blas=").append(NativeBridge.buildBlas(9201, 9001, 3));
                 ByteBuffer inst = ByteBuffer.allocateDirect(13 * 4).order(ByteOrder.nativeOrder());
@@ -110,7 +103,16 @@ public final class CommandHandler extends CommandBase {
              .append(" gpuUs=").append(n > 0 ? timings.getInt(0) : -1)
              .append(" outSum=").append(outSum(outBuf))
              .append(" rb=").append(NativeBridge.readbackDebug());
-            NativeBridge.bindBuffer(0, 0);
+            // 槽位测试放在帧测试之后：槽 0 必须指向输出缓冲，否则着色器写到别处
+            int slotsOk = 0;
+            for (int slot = 1; slot < 4; slot++) {
+                if (NativeBridge.createBuffer(9010 + slot, 256) == 0
+                        && NativeBridge.bindBuffer(slot, 9010 + slot) == 0) slotsOk++;
+            }
+            t.append(" slots=").append(slotsOk);
+            NativeBridge.bindBuffer(3, 9001);
+            NativeBridge.bindBuffer(1, 0);
+            NativeBridge.bindBuffer(2, 0);
             NativeBridge.bindTexture(0, 0);
             NativeBridge.bindTexture(1, 0);
             NativeBridge.bindAccel(0);
