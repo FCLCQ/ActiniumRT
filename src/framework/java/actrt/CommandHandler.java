@@ -32,17 +32,34 @@ public final class CommandHandler extends CommandBase {
     public void execute(net.minecraft.server.MinecraftServer server, ICommandSender sender,
                         String[] args) throws CommandException {
         if (args.length > 0 && "shadow".equalsIgnoreCase(args[0])) {
-            String r = runShadowProbe();
+            boolean run = args.length > 1 && "run".equalsIgnoreCase(args[1]);
+            String r = runShadowProbe(run);
             sender.sendMessage(new TextComponentString(r));
             System.out.println("[actrt] " + r);
             return;
         }
         if (args.length > 0 && "normal".equalsIgnoreCase(args[0])) {
-            int index = 1;
-            try { if (args.length > 1) index = Integer.parseInt(args[1]); } catch (Throwable ignored) { }
-            String r = probeAttachment(index);
+            // 只保留无参形式：读附件 0（颜色）。附件 1 的法线路子已放弃，
+            // 保留一个可用的读数即可，避免命令面出现无意义的分支。
+            String r = probeAttachment(0);
             sender.sendMessage(new TextComponentString(r));
             System.out.println("[actrt] " + r);
+            return;
+        }
+        if (args.length == 0) {
+            String st = "框架: loaded=" + NativeBridge.isAvailable()
+                    + " passes=" + NativeBridge.passCount()
+                    + " accel=" + NativeBridge.hasAccel()
+                    + " checks=" + NativeBridge.checkLog()
+                    + "；用法 /actrt fw | /actrt shadow [run] | /actrt normal";
+            sender.sendMessage(new TextComponentString(st));
+            System.out.println("[actrt] " + st);
+            return;
+        }
+        if (!"fw".equalsIgnoreCase(args[0])) {
+            String usage = "未知子命令 " + args[0] + "；用法 /actrt fw | /actrt shadow [run] | /actrt normal";
+            sender.sendMessage(new TextComponentString(usage));
+            System.out.println("[actrt] " + usage);
             return;
         }
         String out = selfTest();
@@ -106,14 +123,25 @@ public final class CommandHandler extends CommandBase {
     }
 
     /** 取当前相机矩阵与眼睛位置，跑一次阴影探针。 */
-    private static String runShadowProbe() {
+    private static String runShadowProbe(boolean dispatch) {
         net.minecraft.client.Minecraft mc = net.minecraft.client.Minecraft.getMinecraft();
         if (mc.getRenderViewEntity() == null) return "没有可用的相机实体";
         net.minecraft.util.math.Vec3d eye = mc.getRenderViewEntity()
                 .getPositionEyes(mc.getRenderPartialTicks());
-        float[] invVP = ProjectionInfo.inverseViewProjection();
-        if (invVP == null) return "相机矩阵不可用（Iris 管线未活动？）";
-        return RtShadow.probe(eye.x, eye.y, eye.z, invVP);
+        float partial = mc.getRenderPartialTicks();
+        net.minecraft.entity.Entity cam = mc.getRenderViewEntity();
+        float yaw = cam.prevRotationYaw + (cam.rotationYaw - cam.prevRotationYaw) * partial;
+        float pitch = cam.prevRotationPitch + (cam.rotationPitch - cam.prevRotationPitch) * partial;
+        double ry = Math.toRadians(yaw), rp = Math.toRadians(pitch);
+        double cy = Math.cos(ry), sy = Math.sin(ry), cp = Math.cos(rp), sp = Math.sin(rp);
+        float[] fwd = {(float) (-sy * cp), (float) sp, (float) (-cy * cp)};
+        float[] right = {(float) cy, 0f, (float) -sy};
+        float[] up = {(float) (sy * sp), (float) cp, (float) (cy * sp)};
+        float fov = mc.gameSettings.fovSetting;
+        if (fov < 30f) fov = 70f;
+        float tanY = (float) Math.tan(Math.toRadians(fov) / 2.0);
+        float aspect = (float) mc.displayWidth / Math.max(1, mc.displayHeight);
+        return RtShadow.probe(eye.x, eye.y, eye.z, fwd, right, up, tanY * aspect, tanY, dispatch);
     }
 
     private String selfTest() {

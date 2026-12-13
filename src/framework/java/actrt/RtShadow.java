@@ -49,17 +49,22 @@ public final class RtShadow {
      * @param eye  眼睛位置（世界坐标）
      * @param invVP 逆视图投影矩阵，列主序 16 个 float
      */
-    public static String probe(double ex, double ey, double ez, float[] invVP) {
+    public static String probe(double ex, double ey, double ez,
+                             float[] fwd, float[] right, float[] up,
+                             float tanX, float tanY, boolean dispatch) {
         StringBuilder r = new StringBuilder("阴影探针: ");
         try {
             int w = 64, h = 36;
             // 1) 立方体 BLAS
             ByteBuffer cbuf = cube();
-            int rc = NativeBridge.createBuffer(BUF_CUBE, cbuf.capacity());
-            rc |= NativeBridge.uploadBuffer(BUF_CUBE, cbuf, cbuf.capacity());
+            int c1 = NativeBridge.createBuffer(BUF_CUBE, cbuf.capacity());
+            int c2 = NativeBridge.uploadBuffer(BUF_CUBE, cbuf, cbuf.capacity());
             int vtx = cbuf.capacity() / 12;
-            rc |= NativeBridge.buildBlas(BLAS, BUF_CUBE, vtx);
-            if (rc != 0) return r.append("BLAS 失败 rc=").append(rc).toString();
+            int c3 = NativeBridge.buildBlas(BLAS, BUF_CUBE, vtx);
+            if (c1 != 0 || c2 != 0 || c3 != 0) {
+                return r.append("BLAS 步骤失败 创建=").append(c1).append(" 上传=").append(c2)
+                        .append(" 构建=").append(c3).append(" 顶点数=").append(vtx).toString();
+            }
 
             // 2) 实例网格：以玩家为中心 5x1x5，间距 2 格，避免立方体重叠
             int nx = 5, nz = 5;
@@ -76,26 +81,48 @@ public final class RtShadow {
                     i++;
                 }
             }
-            rc = NativeBridge.createBuffer(BUF_INST, inst.capacity());
-            rc |= NativeBridge.uploadBuffer(BUF_INST, inst, inst.capacity());
-            rc |= NativeBridge.buildTlas(TLAS, BUF_INST, count);
-            if (rc != 0) return r.append("TLAS 失败 rc=").append(rc).toString();
+            int t1 = NativeBridge.createBuffer(BUF_INST, inst.capacity());
+            int t2 = NativeBridge.uploadBuffer(BUF_INST, inst, inst.capacity());
+            int t3 = NativeBridge.buildTlas(TLAS, BUF_INST, count);
+            if (t1 != 0 || t2 != 0 || t3 != 0) {
+                return r.append("TLAS 步骤失败 创建=").append(t1).append(" 上传=").append(t2)
+                        .append(" 构建=").append(t3).append(" 实例数=").append(count).toString();
+            }
 
             // 3) 相机参数：invVP(16) + eye.xyz + far + sun.xyz + 保留
             ByteBuffer cam = ByteBuffer.allocateDirect(6 * 16).order(ByteOrder.nativeOrder());
-            for (int k = 0; k < 16; k++) cam.putFloat(k * 4, invVP[k]);
-            cam.putFloat(64, (float) ex); cam.putFloat(68, (float) ey); cam.putFloat(72, (float) ez);
-            cam.putFloat(76, 80.0f);                       // 最大距离
-            cam.putFloat(80, 0.35f); cam.putFloat(84, 0.80f); cam.putFloat(88, 0.45f);  // 太阳方向
-            cam.putFloat(92, 1.0f);
-            rc = NativeBridge.createBuffer(BUF_CAM, cam.capacity());
-            rc |= NativeBridge.uploadBuffer(BUF_CAM, cam, cam.capacity());
-            if (rc != 0) return r.append("相机缓冲失败 rc=").append(rc).toString();
+            cam.putFloat(0, (float) ex); cam.putFloat(4, (float) ey); cam.putFloat(8, (float) ez);
+            cam.putFloat(12, 80.0f);                       // 最大距离
+            cam.putFloat(16, fwd[0]); cam.putFloat(20, fwd[1]); cam.putFloat(24, fwd[2]);
+            cam.putFloat(28, tanX);
+            cam.putFloat(32, right[0]); cam.putFloat(36, right[1]); cam.putFloat(40, right[2]);
+            cam.putFloat(44, tanY);
+            cam.putFloat(48, up[0]); cam.putFloat(52, up[1]); cam.putFloat(56, up[2]);
+            cam.putFloat(60, 0.0f);
+            cam.putFloat(64, 0.35f); cam.putFloat(68, 0.80f); cam.putFloat(72, 0.45f);  // 太阳方向
+            cam.putFloat(76, 1.0f);
+            int m1 = NativeBridge.createBuffer(BUF_CAM, cam.capacity());
+            int m2 = NativeBridge.uploadBuffer(BUF_CAM, cam, cam.capacity());
+            if (m1 != 0 || m2 != 0) {
+                return r.append("相机缓冲失败 创建=").append(m1).append(" 上传=").append(m2).toString();
+            }
+
+            if (!dispatch) {
+                // 只验证加速结构构建：不提交任何 dispatch，排除着色器/射线导致挂起的可能
+                NativeBridge.bindAccel(0);
+                return String.format("阴影构建: BLAS=0 TLAS=0 实例=%d 顶点=%d "
+                        + "眼=(%.2f,%.2f,%.2f) 前=(%.2f,%.2f,%.2f) tanX=%.3f tanY=%.3f"
+                        + "（未提交 dispatch，确认无异常后再用 /actrt shadow run）",
+                        count, vtx, ex, ey, ez, fwd[0], fwd[1], fwd[2], tanX, tanY);
+            }
 
             // 4) 绑定并跑一帧
-            NativeBridge.bindAccel(TLAS);
-            NativeBridge.bindBuffer(0, 0);      // 槽 0 = 输出缓冲（默认）
-            NativeBridge.bindBuffer(1, BUF_CAM); // 槽 1 = 相机参数
+            int a1 = NativeBridge.bindAccel(TLAS);
+            int a2 = NativeBridge.bindBuffer(0, 0);      // 槽 0 = 输出缓冲（默认）
+            int a3 = NativeBridge.bindBuffer(1, BUF_CAM); // 槽 1 = 相机参数
+            if (a1 != 0 || a3 != 0) {
+                return r.append("绑定失败 加速结构=").append(a1).append(" 相机槽=").append(a3).toString();
+            }
             ByteBuffer scene = ByteBuffer.allocateDirect(w * h * 4);
             ByteBuffer out = ByteBuffer.allocateDirect(w * h * 4);
             int b0 = NativeBridge.beginFrame(w, h, scene, null, 0, 0);
@@ -105,8 +132,9 @@ public final class RtShadow {
             NativeBridge.bindBuffer(1, 0);
             NativeBridge.bindAccel(0);
             if (b0 != 0 || p0 != 0 || e0 != 0 || wt != 0) {
-                return r.append("帧失败 rc=").append(b0).append('/').append(p0)
-                        .append('/').append(e0).append('/').append(wt).toString();
+                return r.append("帧失败 begin=").append(b0).append(" pass=").append(p0)
+                        .append(" end=").append(e0).append(" wait=").append(wt)
+                        .append(" checks=").append(NativeBridge.checkLog()).toString();
             }
 
             // 5) 统计：0=被遮挡，1=受光，-1=天空

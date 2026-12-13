@@ -48,35 +48,50 @@ public final class ProjectionInfo {
      */
     public static float[] inverseViewProjection() {
         try {
-            float[] mvArr = new float[16];
-            float[] prArr = new float[16];
-            // 编译期类路径里的 GL11 是 Actinium 的替身，重载集合与 LWJGL 原版不同，
-            // 这里用反射按运行时实际存在的方法取矩阵。
-            Class<?> gl = Class.forName("org.lwjgl.opengl.GL11");
-            java.lang.reflect.Method getFloat = null;
-            for (java.lang.reflect.Method m : gl.getMethods()) {
-                if (m.getName().equals("glGetFloat") && m.getParameterCount() == 2
-                        && m.getParameterTypes()[0] == int.class) {
-                    getFloat = m;
-                    break;
-                }
-            }
-            if (getFloat == null) return null;
-            getFloat.invoke(null, org.lwjgl.opengl.GL11.GL_MODELVIEW_MATRIX, mvArr);
-            getFloat.invoke(null, org.lwjgl.opengl.GL11.GL_PROJECTION_MATRIX, prArr);
             net.minecraft.client.Minecraft mc = net.minecraft.client.Minecraft.getMinecraft();
             if (mc.getRenderViewEntity() == null) return null;
-            net.minecraft.util.math.Vec3d eye = mc.getRenderViewEntity()
-                    .getPositionEyes(mc.getRenderPartialTicks());
-            float[] v = mvArr;
-            // 相机相对渲染：只带旋转，平移列用绝对眼睛位置重建
-            v[12] = (float) -(v[0] * eye.x + v[4] * eye.y + v[8] * eye.z);
-            v[13] = (float) -(v[1] * eye.x + v[5] * eye.y + v[9] * eye.z);
-            v[14] = (float) -(v[2] * eye.x + v[6] * eye.y + v[10] * eye.z);
-            float[] p = prArr;
-            float[] vp = mul(p, v);
+            net.minecraft.entity.Entity cam = mc.getRenderViewEntity();
+            float partial = mc.getRenderPartialTicks();
+            net.minecraft.util.math.Vec3d eye = cam.getPositionEyes(partial);
+
+            // 相机朝向：yaw/pitch 插值，构造视图矩阵
+            float yaw = cam.prevRotationYaw + (cam.rotationYaw - cam.prevRotationYaw) * partial;
+            float pitch = cam.prevRotationPitch + (cam.rotationPitch - cam.prevRotationPitch) * partial;
+            double ry = Math.toRadians(yaw), rp = Math.toRadians(pitch);
+            double cy = Math.cos(ry), sy = Math.sin(ry);
+            double cp = Math.cos(rp), sp = Math.sin(rp);
+
+            // 相机基向量（Minecraft 约定：yaw 绕 Y、pitch 绕 X）
+            float[] right = {(float) cy, 0f, (float) -sy};
+            float[] up = {(float) (sy * sp), (float) cp, (float) (cy * sp)};
+            float[] fwd = {(float) (-sy * cp), (float) sp, (float) (-cy * cp)};
+
+            float[] view = new float[16];
+            view[0] = right[0]; view[4] = right[1]; view[8]  = right[2];
+            view[1] = up[0];    view[5] = up[1];    view[9]  = up[2];
+            view[2] = -fwd[0];  view[6] = -fwd[1];  view[10] = -fwd[2];
+            view[12] = (float) -(view[0] * eye.x + view[4] * eye.y + view[8]  * eye.z);
+            view[13] = (float) -(view[1] * eye.x + view[5] * eye.y + view[9]  * eye.z);
+            view[14] = (float) -(view[2] * eye.x + view[6] * eye.y + view[10] * eye.z);
+            view[15] = 1f;
+
+            // 投影：FOV 取游戏设置，宽高比取当前 framebuffer
+            float fov = mc.gameSettings.fovSetting;
+            if (fov < 30f) fov = 70f;
+            int w = mc.displayWidth > 0 ? mc.displayWidth : 1200;
+            int h = mc.displayHeight > 0 ? mc.displayHeight : 540;
+            float aspect = (float) w / Math.max(1, h);
+            float f = (float) (1.0 / Math.tan(Math.toRadians(fov) / 2.0));
+            float[] pr = new float[16];
+            pr[0] = f / aspect;
+            pr[5] = f;
+            pr[10] = (far + near) / (near - far);
+            pr[11] = -1f;
+            pr[14] = (2f * far * near) / (near - far);
+            float[] vp = mul(pr, view);
             return invert(vp);
         } catch (Throwable t) {
+            FrameworkMod.LOG.warn("相机矩阵计算失败: {}", t.toString());
             return null;
         }
     }
