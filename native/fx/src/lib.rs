@@ -175,7 +175,9 @@ impl Gpu {
             if exts.iter().any(|e| e == "VK_KHR_ray_query") { flags.push("rayQueryUsable"); }
             info.push_str(" features="); info.push_str(&flags.join(","));
         }
-        info.push_str(&format!(" exts={}", exts.len()));
+        info.push_str(&format!(" exts={} tsPeriod={} tsCompute={}", exts.len(),
+            props.limits.timestamp_period,
+            props.limits.timestamp_compute_and_graphics == vk::TRUE));
 
         let qprops = instance.get_physical_device_queue_family_properties(phys);
         let qfam = qprops.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE)).unwrap_or(0) as u32;
@@ -356,12 +358,13 @@ impl Gpu {
         self.device.reset_fences(&[self.fence[prev]]).ok();
         if self.query_pool != vk::QueryPool::null() && self.pending_passes[prev] > 0 {
             let count = (self.pending_passes[prev] * 2) as usize;
+            let base = (prev as u32) * 32;
             let mut buf = vec![0u64; count];
             // WAIT 保证拿到已完成的查询；fence 已 signal，这里不会长时间阻塞
-            if self.device.get_query_pool_results(self.query_pool, 0, &mut buf,
+            if self.device.get_query_pool_results(self.query_pool, base, &mut buf,
                 vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT).is_ok() {
                 let period = self.instance.get_physical_device_properties(self.phys)
-                    .limits.timestamp_period;
+                    .limits.timestamp_period.max(1.0);
                 let mut us = Vec::with_capacity(self.pending_passes[prev] as usize);
                 let mut i = 0;
                 while i + 1 < count {
@@ -494,7 +497,9 @@ impl Gpu {
         self.begin_frame_cb()?;
         // 查询池必须在使用前重置，否则时间戳写入无效、读回永远是 0
         let cb = self.cb;
-        self.device.cmd_reset_query_pool(cb, self.query_pool, 0, 64);
+        // 只重置本槽区间：另一槽的结果还要在本帧末尾读取，整池重置会把它抹掉
+        let base = (self.flip as u32) * 32;
+        self.device.cmd_reset_query_pool(cb, self.query_pool, base, 32);
         self.record_uploads(sw, sh, depth_valid);
         self.frame_open = true;
         self.frame_passes = 0;
@@ -546,7 +551,7 @@ impl Gpu {
         if pass as usize >= self.pipelines.len() {
             return Err(format!("pass {} out of range ({})", pass, self.pipelines.len()));
         }
-        let q = self.frame_passes * 2;
+        let q = (self.flip as u32) * 32 + self.frame_passes * 2;
         if q as usize + 1 >= self.pass_us.len() { return Err("too many passes in one frame".into()); }
         let cb = self.cb;
         self.device.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, self.query_pool, q);
