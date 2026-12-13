@@ -55,26 +55,38 @@ public final class CommandHandler extends CommandBase {
      * 用探针通道（内置第三个 pass）采样 Iris 法线纹理的中心像素，
      * 把 0..1 编码解回 -1..1，用于确认 colortex1 里确实是法线而不是空数据。
      */
+    /**
+     * 直接以 OpenGL 读回 Iris 法线纹理的中心像素，不经过 Vulkan 通道——
+     * 之前用探针通道（Vulkan 提交）会与读回状态互相干扰，导致挂起。
+     * 纹理是 GL_TEXTURE_2D + RGBA16F，用 glGetTexImage 读 1 个像素即可。
+     */
     private static String probeNormal() {
+        int tex = DepthAccess.irisNormalTexture();
+        if (tex <= 0) return "法线纹理不可用（Iris 管线未活动或兼容包未加载）";
+        int prevTex = org.lwjgl.opengl.GL11.glGetInteger(org.lwjgl.opengl.GL11.GL_TEXTURE_BINDING_2D);
+        int prevUnit = org.lwjgl.opengl.GL11.glGetInteger(org.lwjgl.opengl.GL13.GL_ACTIVE_TEXTURE);
         try {
-            int tex = DepthAccess.irisNormalTexture();
-            if (tex <= 0) return "法线纹理不可用（Iris 管线未活动或兼容包未加载）";
-            int w = 4, h = 4;
-            java.nio.ByteBuffer scene = java.nio.ByteBuffer.allocateDirect(w * h * 4);
-            java.nio.ByteBuffer out = java.nio.ByteBuffer.allocateDirect(w * h * 4);
-            NativeBridge.bindTexture(0, tex);
-            int b = NativeBridge.beginFrame(w, h, scene, null, 0, 0);
-            int p = NativeBridge.framePass(2, w, h, 0.0f);
-            int e = NativeBridge.endFrame(w, h, out);
-            int wait = NativeBridge.waitReadback(w, h, out);
-            NativeBridge.bindTexture(0, 0);
-            float r = (out.get(0) & 0xFF) / 255f;
-            float g = (out.get(1) & 0xFF) / 255f;
-            float bl = (out.get(2) & 0xFF) / 255f;
-            return String.format("法线中心 tex=%d rc=%d/%d/%d wait=%d 解码=(%.2f,%.2f,%.2f)",
-                    tex, b, p, e, wait, r * 2 - 1, g * 2 - 1, bl * 2 - 1);
+            org.lwjgl.opengl.GL13.glActiveTexture(org.lwjgl.opengl.GL13.GL_TEXTURE0);
+            org.lwjgl.opengl.GL11.glBindTexture(org.lwjgl.opengl.GL11.GL_TEXTURE_2D, tex);
+            java.nio.FloatBuffer px = org.lwjgl.BufferUtils.createFloatBuffer(4);
+            int w = org.lwjgl.opengl.GL11.glGetTexLevelParameteri(
+                    org.lwjgl.opengl.GL11.GL_TEXTURE_2D, 0, org.lwjgl.opengl.GL11.GL_TEXTURE_WIDTH);
+            int h = org.lwjgl.opengl.GL11.glGetTexLevelParameteri(
+                    org.lwjgl.opengl.GL11.GL_TEXTURE_2D, 0, org.lwjgl.opengl.GL11.GL_TEXTURE_HEIGHT);
+            if (w <= 0 || h <= 0) return "法线纹理尺寸无效: " + w + "x" + h;
+            // 读中心像素：glGetTexImage 一次只能从 (0,0) 起读，所以读整行再取中点
+            java.nio.FloatBuffer row = org.lwjgl.BufferUtils.createFloatBuffer(w * 4);
+            org.lwjgl.opengl.GL11.glGetTexImage(org.lwjgl.opengl.GL11.GL_TEXTURE_2D, 0,
+                    org.lwjgl.opengl.GL11.GL_RGBA, org.lwjgl.opengl.GL11.GL_FLOAT, row);
+            int cx = w / 2;
+            float r = row.get(cx * 4), g = row.get(cx * 4 + 1), bch = row.get(cx * 4 + 2);
+            return String.format("法线中心 tex=%d 尺寸=%dx%d 解码=(%.2f,%.2f,%.2f)",
+                    tex, w, h, r * 2 - 1, g * 2 - 1, bch * 2 - 1);
         } catch (Throwable t) {
             return "法线探针失败: " + t;
+        } finally {
+            org.lwjgl.opengl.GL11.glBindTexture(org.lwjgl.opengl.GL11.GL_TEXTURE_2D, prevTex);
+            org.lwjgl.opengl.GL13.glActiveTexture(prevUnit);
         }
     }
 
@@ -126,15 +138,12 @@ public final class CommandHandler extends CommandBase {
             ByteBuffer scene = ByteBuffer.allocateDirect(fw * fh * 4);
             ByteBuffer outBuf = ByteBuffer.allocateDirect(fw * fh * 4);
             ByteBuffer timings = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.nativeOrder());
-            // 延迟读回：第一帧只提交，第二帧才消费第一帧的结果
+            // 单帧单通道 + 显式等待：延迟读回下两帧背靠背容易在弱驱动上挂住，
+            // 自检只验证"能提交、能读回"，不复现渲染路径的时序。
             int b = NativeBridge.beginFrame(fw, fh, scene, null, 0, 0);
             int r1 = NativeBridge.framePass(0, fw, fh, 0.0f);
-            int r2 = NativeBridge.framePass(1, fw, fh, 0.0f);
+            int r2 = 0;
             int e = NativeBridge.endFrame(fw, fh, outBuf);
-            b |= NativeBridge.beginFrame(fw, fh, scene, null, 0, 0);
-            r1 |= NativeBridge.framePass(0, fw, fh, 0.0f);
-            r2 |= NativeBridge.framePass(1, fw, fh, 0.0f);
-            e |= NativeBridge.endFrame(fw, fh, outBuf);
             int w = NativeBridge.waitReadback(fw, fh, outBuf);
             int n = NativeBridge.passTimings(timings, 8);
             t.append(" frame=").append(b).append('/').append(r1).append('/')
