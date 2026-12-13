@@ -108,7 +108,8 @@ public final class CommandHandler extends CommandBase {
             t.append(" frame=").append(b).append('/').append(r1).append('/')
              .append(r2).append('/').append(e)
              .append(" gpuUs=").append(n > 0 ? timings.getInt(0) : -1)
-             .append(" outSum=").append(outSum(outBuf));
+             .append(" outSum=").append(outSum(outBuf))
+             .append(" rb=").append(NativeBridge.readbackDebug());
             NativeBridge.bindBuffer(0, 0);
             NativeBridge.bindTexture(0, 0);
             NativeBridge.bindTexture(1, 0);

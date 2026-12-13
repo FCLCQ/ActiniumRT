@@ -110,6 +110,9 @@ public final class NativeBridge {
     /** 结束一帧：提交一次并延迟读回。 */
     public static native int endFrame(int width, int height, ByteBuffer out);
 
+    /** 读回链路状态：pending、last_n、fence 状态、计时缓冲前两项。 */
+    public static native String readbackDebug();
+
     /** 上一帧各通道的 GPU 微秒，写入 u32 数组；返回实际写入数量。 */
     public static native int passTimings(ByteBuffer outMicros, int count);
 

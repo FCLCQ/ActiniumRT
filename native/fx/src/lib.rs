@@ -884,6 +884,28 @@ pub extern "system" fn Java_actrt_NativeBridge_endFrame(
     }
 }
 
+/// 读回链路状态：pending 标记、last_n、两个 fence 的状态、计时缓冲前两项。
+#[no_mangle]
+pub extern "system" fn Java_actrt_NativeBridge_readbackDebug(
+    env: *mut c_void, _this: *mut c_void,
+) -> *mut c_void {
+    let g = GPU.lock().unwrap();
+    let gpu = match g.0.as_ref() { Some(x) => x, None => return unsafe { new_string_utf(env, "no-gpu") } };
+    let f0 = if gpu.fence[0] == vk::Fence::null() { "none".to_string() }
+        else { match unsafe { gpu.device.get_fence_status(gpu.fence[0]) } {
+            Ok(true) => "sig".to_string(), Ok(false) => "wait".to_string(), _ => "err".to_string() } };
+    let f1 = if gpu.fence[1] == vk::Fence::null() { "none".to_string() }
+        else { match unsafe { gpu.device.get_fence_status(gpu.fence[1]) } {
+            Ok(true) => "sig".to_string(), Ok(false) => "wait".to_string(), _ => "err".to_string() } };
+    let us = if gpu.pass_us.len() >= 2 {
+        format!("[{},{}]", gpu.pass_us[0], gpu.pass_us[1])
+    } else { "[]".to_string() };
+    let txt = format!("pend={},{} lastN={} f0={} f1={} us={} flip={}",
+        gpu.pending[0] as u8, gpu.pending[1] as u8, gpu.last_n, f0, f1, us, gpu.flip);
+    drop(g);
+    unsafe { new_string_utf(env, &txt) }
+}
+
 /// 上一帧各通道的 GPU 微秒，写入调用方缓冲（u32 数组）。返回写入数量。
 #[no_mangle]
 pub extern "system" fn Java_actrt_NativeBridge_passTimings(
