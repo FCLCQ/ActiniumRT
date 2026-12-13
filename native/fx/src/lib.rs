@@ -1695,14 +1695,24 @@ pub extern "system" fn Java_actrt_NativeBridge_buildTlas(
             // 实例数组写进一个独立的设备缓冲（必须 SHADER_DEVICE_ADDRESS）
             let bytes = (insts.len() as u64) * std::mem::size_of::<vk::AccelerationStructureInstanceKHR>() as u64;
             let (inst_buf, inst_mem) = match gpu.buffer(bytes,
+                // 必须是可从 CPU 写入的内存：之前用 DEVICE_LOCAL 再 map，映射失败被
+                // if let 吞掉，实例数组保持全零，TLAS 因此没有任何有效实例。
                 vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
                     | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
-                vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT) {
                 Ok(v) => v, Err(_) => return 3,
             };
-            if let Ok(dst) = gpu.device.map_memory(inst_mem, 0, bytes, vk::MemoryMapFlags::empty()) {
-                std::ptr::copy_nonoverlapping(insts.as_ptr() as *const u8, dst as *mut u8, bytes as usize);
-                gpu.device.unmap_memory(inst_mem);
+            match gpu.device.map_memory(inst_mem, 0, bytes, vk::MemoryMapFlags::empty()) {
+                Ok(dst) => {
+                    std::ptr::copy_nonoverlapping(insts.as_ptr() as *const u8, dst as *mut u8, bytes as usize);
+                    gpu.device.unmap_memory(inst_mem);
+                }
+                Err(e) => {
+                    note_check(&format!("TLAS 实例缓冲映射失败: {:?}", e));
+                    gpu.device.destroy_buffer(inst_buf, None);
+                    gpu.device.free_memory(inst_mem, None);
+                    return 4;
+                }
             }
             let dev_addr = gpu.device.get_buffer_device_address(
                 &vk::BufferDeviceAddressInfo::default().buffer(inst_buf));

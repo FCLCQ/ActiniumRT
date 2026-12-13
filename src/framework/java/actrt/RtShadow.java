@@ -146,13 +146,19 @@ public final class RtShadow {
             }
 
             // 5) 统计：r=命中, g=遮挡, b=命中距离
-            int hit = 0, occluded = 0, sky = 0;
+            int hit = 0, occluded = 0, sky = 0, untouched = 0, marked = 0;
             float maxT = 0f, sumT = 0f;
             for (int k = 0; k < w * h; k++) {
                 int hitByte = out.get(k * 4) & 0xFF;
                 int occByte = out.get(k * 4 + 1) & 0xFF;
                 int tByte = out.get(k * 4 + 2) & 0xFF;
-                if (hitByte == 0) { sky++; continue; }
+                if (hitByte == 0) {
+                    sky++;
+                    // 未命中时着色器会把 b 写 1.0（255）作为"执行过"的标记；
+                    // b 仍为 0 说明这一个像素根本没被写过。
+                    if (tByte == 0) untouched++; else marked++;
+                    continue;
+                }
                 hit++;
                 if (occByte != 0) occluded++;
                 float t = tByte / 255f * 100f;
@@ -161,9 +167,9 @@ public final class RtShadow {
             }
             int total = w * h;
             return String.format("%s 实例=%d 像素=%d 命中=%d(%.1f%%) 其中遮挡=%d(%.1f%%) "
-                            + "未命中(天空)=%d 平均距离=%.1f 最远=%.1f",
+                            + "未命中=%d(标记%d/未写%d) 平均距离=%.1f 最远=%.1f",
                     "阴影探针", count, total, hit, 100.0 * hit / total,
-                    occluded, 100.0 * occluded / Math.max(1, total), sky,
+                    occluded, 100.0 * occluded / Math.max(1, total), sky, marked, untouched,
                     hit > 0 ? sumT / hit : 0f, maxT);
         } catch (Throwable t) {
             return "阴影探针失败: " + t;
