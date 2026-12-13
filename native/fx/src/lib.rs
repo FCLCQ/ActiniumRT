@@ -346,9 +346,10 @@ impl Gpu {
 
     /// 帧首：把上一帧的 fence 收掉，并把其结果转成可读的字节。
     /// 返回 false 表示这一帧没有已完成的结果（首帧或仍在使用中）。
-    unsafe fn collect_previous(&mut self, out: &mut [u8], n: usize) -> bool {
-        let slot = self.flip;       // 本帧将使用这一槽，上一帧用的是另一槽
-        let prev = 1 - slot;
+    /// 读取指定槽位那一帧的结果。
+    /// 注意：调用时 self.flip 已经切到下一帧，所以槽位必须由调用方显式给出，
+    /// 不能在这里用 self.flip 反推——否则会去读刚提交、尚未完成的那一帧。
+    unsafe fn collect_previous(&mut self, prev: usize, out: &mut [u8], n: usize) -> bool {
         if !self.pending[prev] || self.last_n != n { return false; }
         if self.fence[prev] == vk::Fence::null() { return false; }
         match self.device.get_fence_status(self.fence[prev]) {
@@ -603,7 +604,9 @@ impl Gpu {
         self.frame_open = false;
         self.last_dispatch_us = 0;
         self.last_readback_us = 0;
-        self.collect_previous(out, n);
+        // 翻转之后的 flip 正好指向上一次提交的槽位
+        let prev = self.flip;
+        self.collect_previous(prev, out, n);
         Ok(())
     }
 

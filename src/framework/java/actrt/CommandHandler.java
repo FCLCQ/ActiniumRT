@@ -36,6 +36,15 @@ public final class CommandHandler extends CommandBase {
         System.out.println("[ActiniumRT] " + out);
     }
 
+    /** 读回缓冲里非零字节的数量，用来判断读回链路是否真的产出数据。 */
+    private static int outSum(java.nio.ByteBuffer b) {
+        int sum = 0;
+        for (int i = 0; i < b.capacity(); i++) {
+            if (b.get(i) != 0) sum++;
+        }
+        return sum;
+    }
+
     private String selfTest() {
         StringBuilder r = new StringBuilder("框架: ");
         try {
@@ -98,7 +107,8 @@ public final class CommandHandler extends CommandBase {
             int n = NativeBridge.passTimings(timings, 8);
             t.append(" frame=").append(b).append('/').append(r1).append('/')
              .append(r2).append('/').append(e)
-             .append(" gpuUs=").append(n > 0 ? timings.getInt(0) : -1);
+             .append(" gpuUs=").append(n > 0 ? timings.getInt(0) : -1)
+             .append(" outSum=").append(outSum(outBuf));
             NativeBridge.bindBuffer(0, 0);
             NativeBridge.bindTexture(0, 0);
             NativeBridge.bindTexture(1, 0);
