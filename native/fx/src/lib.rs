@@ -84,7 +84,10 @@ struct Gpu {
     dummy_depth_mem: vk::DeviceMemory,
     cache: vk::PipelineCache,
     // ---- 每帧单次提交所需的复用资源 ----
-    cb: vk::CommandBuffer,
+    cb: [vk::CommandBuffer; 2],
+    /// 当前记录的槽位与正在使用的命令缓冲。
+    frame_slot: usize,
+    cb_active: vk::CommandBuffer,
     fence: [vk::Fence; 2],
     read_buf_b: vk::Buffer,
     read_mem_b: vk::DeviceMemory,
@@ -338,7 +341,8 @@ impl Gpu {
                  depth_buf: vk::Buffer::null(), depth_mem: vk::DeviceMemory::null(), depth_cap: 0,
                  depth_staging: vk::Buffer::null(), depth_staging_mem: vk::DeviceMemory::null(),
                  dummy_depth: vk::Buffer::null(), dummy_depth_mem: vk::DeviceMemory::null(),
-                 cb: vk::CommandBuffer::null(), fence: [vk::Fence::null(); 2],
+                 cb: [vk::CommandBuffer::null(); 2], frame_slot: 0,
+                 cb_active: vk::CommandBuffer::null(), fence: [vk::Fence::null(); 2],
                  read_buf_b: vk::Buffer::null(), read_mem_b: vk::DeviceMemory::null(),
                  flip: 0, pending: [false; 2], last_n: 0, created: 0, destroyed: 0,
                  accels: std::collections::HashMap::new(), accel_top: std::collections::HashMap::new(),
@@ -549,12 +553,14 @@ impl Gpu {
             std::ptr::copy_nonoverlapping(d.as_ptr() as *const u8, dptr as *mut u8, depth_len * 4);
             self.device.unmap_memory(self.depth_staging_mem);
         }
-        self.begin_frame_cb()?;
-        // 查询池必须在使用前重置，否则时间戳写入无效、读回永远是 0
-        let cb = self.cb;
-        // 只重置本槽区间：另一槽的结果还要在本帧末尾读取，整池重置会把它抹掉
-        let base = (self.flip as u32) * 32;
+        let slot = self.flip;
+        self.begin_frame_cb(slot)?;
+        // 查询池必须在使用前重置，否则时间戳写入无效、读回永远是 0。
+        // 只重置本槽区间：另一槽的结果还要在本帧末尾读取，整池重置会把它抹掉。
+        let cb = self.cb_active;
+        let base = (slot as u32) * 32;
         self.device.cmd_reset_query_pool(cb, self.query_pool, base, 32);
+
         self.record_uploads(sw, sh, depth_valid);
         self.frame_open = true;
         self.frame_passes = 0;
@@ -564,7 +570,7 @@ impl Gpu {
 
     /// 记录上传与图像布局转换到当前命令缓冲。
     unsafe fn record_uploads(&mut self, sw: u32, sh: u32, depth_valid: bool) {
-        let cb = self.cb;
+        let cb = self.cb_active;
         let img = self.scene_img;
         let rng = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR,
             base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
@@ -608,7 +614,7 @@ impl Gpu {
         }
         let q = (self.flip as u32) * 32 + self.frame_passes * 2;
         if q as usize + 1 >= self.pass_us.len() { return Err("too many passes in one frame".into()); }
-        let cb = self.cb;
+        let cb = self.cb_active;
         self.device.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, self.query_pool, q);
         self.record_dispatch(pass, w, h, time)?;
         self.device.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.query_pool, q + 1);
@@ -626,7 +632,7 @@ impl Gpu {
         let gx = (w as u32 + 7) / 8;
         let gy = (h as u32 + 7) / 8;
         let sets = [self.desc_set];
-        let cb = self.cb;
+        let cb = self.cb_active;
         self.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
         self.device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, self.pipe_layout, 0, &sets, &[]);
         self.device.cmd_push_constants(cb, self.pipe_layout, vk::ShaderStageFlags::COMPUTE, 0, pcbytes);
@@ -639,7 +645,7 @@ impl Gpu {
         if !self.frame_open { return Err("frame not open".into()); }
         let n = w * h;
         self.ensure_out(n)?;
-        let cb = self.cb;
+        let cb = self.cb_active;
         let b = vk::BufferMemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ)
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
@@ -649,7 +655,7 @@ impl Gpu {
         let dst = if self.flip == 0 { self.read_buf } else { self.read_buf_b };
         self.device.cmd_copy_buffer(cb, self.out_buf, dst,
             &[vk::BufferCopy::default().size((n * 16) as u64)]);
-        let slot = self.flip;
+        let slot = self.frame_slot;
         self.end_frame_cb(cb, slot)?;
         self.flip = 1 - self.flip;
         self.pending[slot] = true;
@@ -684,20 +690,23 @@ impl Gpu {
     }
 
     /// 取得复用的主命令缓冲并开始记录。
-    unsafe fn begin_frame_cb(&mut self) -> Result<vk::CommandBuffer, String> {
-        if self.cb == vk::CommandBuffer::null() {
+    unsafe fn begin_frame_cb(&mut self, slot: usize) -> Result<vk::CommandBuffer, String> {
+        if self.cb[slot] == vk::CommandBuffer::null() {
             let cbs = self.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default()
                 .command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))
                 .map_err(|e| format!("cb: {:?}", e))?;
-            self.cb = cbs[0];
+            self.cb[slot] = cbs[0];
             self.created += 1;
         }
-        self.device.reset_command_buffer(self.cb, vk::CommandBufferResetFlags::empty())
+        // 每个槽位独占一个命令缓冲：上一帧可能还在执行，不能重置同一份
+        self.device.reset_command_buffer(self.cb[slot], vk::CommandBufferResetFlags::empty())
             .map_err(|e| format!("reset cb: {:?}", e))?;
-        self.device.begin_command_buffer(self.cb, &vk::CommandBufferBeginInfo::default()
+        self.device.begin_command_buffer(self.cb[slot], &vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
             .map_err(|e| format!("begin: {:?}", e))?;
-        Ok(self.cb)
+        self.cb_active = self.cb[slot];
+        self.frame_slot = slot;
+        Ok(self.cb[slot])
     }
 
     /// 结束记录、提交到 fence 并等待（仅此一次等待）。
@@ -843,8 +852,10 @@ impl Drop for Gpu {
             for p in self.pipelines.drain(..) { dev.destroy_pipeline(p, None); self.destroyed += 1; }
             for sh in self.shaders.drain(..) { dev.destroy_shader_module(sh, None); self.destroyed += 1; }
             for f in self.fence { if f != vk::Fence::null() { dev.destroy_fence(f, None); self.destroyed += 1; } }
-            if self.cb != vk::CommandBuffer::null() {
-                dev.free_command_buffers(self.pool, &[self.cb]);
+            for cb in self.cb {
+                if cb != vk::CommandBuffer::null() {
+                    dev.free_command_buffers(self.pool, &[cb]);
+                }
             }
             for (b, m) in [(self.out_buf, self.out_mem), (self.read_buf, self.read_mem),
                            (self.read_buf_b, self.read_mem_b),
@@ -883,6 +894,11 @@ unsafe fn direct_addr(env: *mut c_void, obj: *mut c_void) -> *mut c_void {
 
 #[no_mangle]
 pub extern "system" fn Java_actrt_NativeBridge_init(_env: *mut c_void, _this: *mut c_void) -> i32 {
+    // 幂等：已初始化时直接返回成功，避免重复调用把正在使用的设备销毁重建
+    {
+        let h = GPU.lock().unwrap();
+        if h.0.is_some() { return 0; }
+    }
     match unsafe { Gpu::new() } {
         Ok(g) => { let mut h = GPU.lock().unwrap(); h.0 = Some(g); 0 }
         Err(e) => { log(&format!("init failed: {}", e)); 1 }
