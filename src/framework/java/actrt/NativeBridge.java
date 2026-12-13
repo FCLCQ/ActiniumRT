@@ -113,6 +113,9 @@ public final class NativeBridge {
     /** 设置校验开关；需在 init() 之前调用。 */
     public static native int setValidation(int on);
 
+    /** 最近一次加速结构构建的诊断信息（BLAS/TLAS 尺寸、实例数、设备地址）。 */
+    public static native String accelDebug();
+
     /** 运行时断言计数与最近的消息；"0" 表示没有违反状态机约定。 */
     public static native String checkLog();
 

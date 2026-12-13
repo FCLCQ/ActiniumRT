@@ -118,10 +118,11 @@ public final class RtShadow {
             if (!dispatch) {
                 // 只验证加速结构构建：不提交任何 dispatch，排除着色器/射线导致挂起的可能
                 NativeBridge.bindAccel(0);
-                return String.format("阴影构建: BLAS=0 TLAS=0 实例=%d 顶点=%d "
+                return String.format("阴影构建: BLAS=0 TLAS=0 实例=%d 顶点=%d %s "
                         + "眼=(%.2f,%.2f,%.2f) 前=(%.2f,%.2f,%.2f) tanX=%.3f tanY=%.3f"
                         + "（未提交 dispatch，确认无异常后再用 /actrt shadow run）",
-                        count, vtx, ex, ey, ez, fwd[0], fwd[1], fwd[2], tanX, tanY);
+                        count, vtx, NativeBridge.accelDebug(),
+                        ex, ey, ez, fwd[0], fwd[1], fwd[2], tanX, tanY);
             }
 
             // 4) 绑定并跑一帧

@@ -27,6 +27,13 @@ fn log(msg: &str) {
 const SLOTS: u32 = 4;
 
 /// 由 Java 侧设置的校验开关（0/1）；与 ACTRT_VALIDATION 环境变量取或。
+/// 加速结构构建诊断：尺寸、实例数、顶点/索引设备地址、AS 地址。
+static ACCEL_DEBUG: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn accel_note(text: String) {
+    if let Ok(mut slot) = ACCEL_DEBUG.lock() { *slot = text; }
+}
+
 static VALIDATION_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 诊断：环境变量是否被读到、驱动是否提供该层。
 static VALIDATION_ENV_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1042,6 +1049,15 @@ pub extern "system" fn Java_actrt_NativeBridge_checkLog(
     unsafe { new_string_utf(env, &txt) }
 }
 
+/// 最近一次加速结构构建的诊断信息。
+#[no_mangle]
+pub extern "system" fn Java_actrt_NativeBridge_accelDebug(
+    env: *mut c_void, _this: *mut c_void,
+) -> *mut c_void {
+    let text = ACCEL_DEBUG.lock().map(|s| s.clone()).unwrap_or_default();
+    unsafe { new_string_utf(env, &text) }
+}
+
 /// 设置校验开关（0/1）。Java 侧在 init 之前调用。
 #[no_mangle]
 pub extern "system" fn Java_actrt_NativeBridge_setValidation(
@@ -1673,6 +1689,8 @@ pub extern "system" fn Java_actrt_NativeBridge_buildBlas(
             let addr = loader.get_acceleration_structure_device_address(
                 &vk::AccelerationStructureDeviceAddressInfoKHR::default()
                     .acceleration_structure(accel));
+            accel_note(format!("BLAS id={} 尺寸={} 顶点数={} vaddr=0x{:x} iaddr=0x{:x} asAddr=0x{:x}",
+                id, sizes.acceleration_structure_size, vertex_count, vaddr, iaddr, addr));
             gpu.accel_top.insert(id as u32, false);
             if let Some((oa, ob, om, _)) = gpu.accels.remove(&(id as u32)) {
                 loader.destroy_acceleration_structure(oa, None);
@@ -1826,6 +1844,11 @@ pub extern "system" fn Java_actrt_NativeBridge_buildTlas(
                 loader.destroy_acceleration_structure(oa, None);
                 gpu.device.destroy_buffer(ob, None); gpu.device.free_memory(om, None);
                 gpu.destroyed += 3;
+            }
+            {
+                let prev = ACCEL_DEBUG.lock().map(|s| s.clone()).unwrap_or_default();
+                accel_note(format!("{} | TLAS id={} 尺寸={} 实例={} 数据地址=0x{:x} asAddr=0x{:x}",
+                    prev, id, sizes.acceleration_structure_size, instance_count, dev_addr, addr));
             }
             gpu.accels.insert(id as u32, (accel, ab, am, addr));
             gpu.accel_top.insert(id as u32, true);
