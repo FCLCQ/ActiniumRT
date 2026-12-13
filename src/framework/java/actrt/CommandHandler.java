@@ -60,6 +60,13 @@ public final class CommandHandler extends CommandBase {
      * 之前用探针通道（Vulkan 提交）会与读回状态互相干扰，导致挂起。
      * 纹理是 GL_TEXTURE_2D + RGBA16F，用 glGetTexImage 读 1 个像素即可。
      */
+    /**
+     * 以 OpenGL 读回 Iris 法线纹理的中心像素，不经过 Vulkan。
+     *
+     * <p>Actinium 的 GLSM 只提供 ByteBuffer/IntBuffer 版的 glGetTexImage，没有 FloatBuffer；
+     * 而且它内部走的是"挂 FBO + readPixels"，一次必须读满整张图，所以这里用
+     * RGBA + UNSIGNED_BYTE 读（每像素 4 字节），精度 1/255 对方向校验足够。
+     */
     private static String probeNormal() {
         int tex = DepthAccess.irisNormalTexture();
         if (tex <= 0) return "法线纹理不可用（Iris 管线未活动或兼容包未加载）";
@@ -68,20 +75,21 @@ public final class CommandHandler extends CommandBase {
         try {
             org.lwjgl.opengl.GL13.glActiveTexture(org.lwjgl.opengl.GL13.GL_TEXTURE0);
             org.lwjgl.opengl.GL11.glBindTexture(org.lwjgl.opengl.GL11.GL_TEXTURE_2D, tex);
-            java.nio.FloatBuffer px = org.lwjgl.BufferUtils.createFloatBuffer(4);
             int w = org.lwjgl.opengl.GL11.glGetTexLevelParameteri(
                     org.lwjgl.opengl.GL11.GL_TEXTURE_2D, 0, org.lwjgl.opengl.GL11.GL_TEXTURE_WIDTH);
             int h = org.lwjgl.opengl.GL11.glGetTexLevelParameteri(
                     org.lwjgl.opengl.GL11.GL_TEXTURE_2D, 0, org.lwjgl.opengl.GL11.GL_TEXTURE_HEIGHT);
             if (w <= 0 || h <= 0) return "法线纹理尺寸无效: " + w + "x" + h;
-            // 读中心像素：glGetTexImage 一次只能从 (0,0) 起读，所以读整行再取中点
-            java.nio.FloatBuffer row = org.lwjgl.BufferUtils.createFloatBuffer(w * 4);
+            java.nio.ByteBuffer buf = org.lwjgl.BufferUtils.createByteBuffer(w * h * 4);
             org.lwjgl.opengl.GL11.glGetTexImage(org.lwjgl.opengl.GL11.GL_TEXTURE_2D, 0,
-                    org.lwjgl.opengl.GL11.GL_RGBA, org.lwjgl.opengl.GL11.GL_FLOAT, row);
-            int cx = w / 2;
-            float r = row.get(cx * 4), g = row.get(cx * 4 + 1), bch = row.get(cx * 4 + 2);
-            return String.format("法线中心 tex=%d 尺寸=%dx%d 解码=(%.2f,%.2f,%.2f)",
-                    tex, w, h, r * 2 - 1, g * 2 - 1, bch * 2 - 1);
+                    org.lwjgl.opengl.GL11.GL_RGBA, org.lwjgl.opengl.GL11.GL_UNSIGNED_BYTE, buf);
+            int cx = w / 2, cy = h / 2;
+            int i = (cy * w + cx) * 4;
+            float r = (buf.get(i) & 0xFF) / 127.5f - 1f;
+            float g = (buf.get(i + 1) & 0xFF) / 127.5f - 1f;
+            float b = (buf.get(i + 2) & 0xFF) / 127.5f - 1f;
+            return String.format("法线中心 tex=%d 尺寸=%dx%d 原始=(%d,%d,%d) 解码=(%.2f,%.2f,%.2f)",
+                    tex, w, h, buf.get(i) & 0xFF, buf.get(i + 1) & 0xFF, buf.get(i + 2) & 0xFF, r, g, b);
         } catch (Throwable t) {
             return "法线探针失败: " + t;
         } finally {
