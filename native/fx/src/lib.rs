@@ -646,7 +646,10 @@ impl Gpu {
         if q as usize + 1 >= self.pass_us.len() { return Err("too many passes in one frame".into()); }
         let cb = self.cb_active;
         self.device.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, self.query_pool, q);
-        self.record_dispatch(pass, w, h, time)?;
+        if let Err(e) = self.record_dispatch(pass, w, h, time) {
+            note_check(&format!("frame_pass({}) 失败: {}", pass, e));
+            return Err(e);
+        }
         self.device.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.query_pool, q + 1);
         self.frame_passes += 1;
         Ok(())
@@ -654,7 +657,10 @@ impl Gpu {
 
     /// 绑定管线、描述符与推送常量并分发。
     unsafe fn record_dispatch(&mut self, pass: u32, w: usize, h: usize, time: f32) -> Result<(), String> {
-        let pipeline = match self.pipelines.get(pass as usize) { Some(p) => *p, None => return Err("bad pass".into()) };
+        let pipeline = match self.pipelines.get(pass as usize) {
+            Some(p) if *p != vk::Pipeline::null() => *p,
+            _ => return Err(format!("通道 {} 不存在（已注册 {} 个）", pass, self.pipelines.len())),
+        };
         let mut pc = [0u32; 8];
         pc[0] = w as u32; pc[1] = h as u32; pc[4] = time.to_bits();
         pc[5] = if self.depth_valid { 1 } else { 0 };
