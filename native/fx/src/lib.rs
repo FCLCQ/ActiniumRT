@@ -1559,12 +1559,41 @@ pub extern "system" fn Java_actrt_NativeBridge_buildBlas(
             if (vertex_count as u64) * 12 > vsize { return 8; }
             let vaddr = gpu.device.get_buffer_device_address(
                 &vk::BufferDeviceAddressInfo::default().buffer(vbuf));
+            // 部分移动驱动对"无索引三角形"的 BLAS 支持不完整，这里合成 0..n-1 的索引，
+            // 统一走索引三角形路径。
+            let tris = (vertex_count / 3) as u64;
+            let idx_bytes = tris * 3 * 4;
+            let (ibuf, imem) = match gpu.buffer(idx_bytes,
+                vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+                    | vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT) {
+                Ok(v) => v, Err(_) => return 3,
+            };
+            {
+                let ptr = gpu.device.map_memory(imem, 0, idx_bytes, vk::MemoryMapFlags::empty());
+                match ptr {
+                    Ok(p) => {
+                        let out = std::slice::from_raw_parts_mut(p as *mut u32, (tris * 3) as usize);
+                        for (i, slot) in out.iter_mut().enumerate() { *slot = i as u32; }
+                        gpu.device.unmap_memory(imem);
+                    }
+                    Err(e) => {
+                        note_check(&format!("BLAS 索引缓冲映射失败: {:?}", e));
+                        gpu.device.destroy_buffer(ibuf, None);
+                        gpu.device.free_memory(imem, None);
+                        return 4;
+                    }
+                }
+            }
+            let iaddr = gpu.device.get_buffer_device_address(
+                &vk::BufferDeviceAddressInfo::default().buffer(ibuf));
             let tri = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
                 .vertex_format(vk::Format::R32G32B32_SFLOAT)
                 .vertex_data(vk::DeviceOrHostAddressConstKHR { device_address: vaddr })
                 .vertex_stride(12)
                 .max_vertex(vertex_count as u32 - 1)
-                .index_type(vk::IndexType::NONE_KHR);
+                .index_type(vk::IndexType::UINT32)
+                .index_data(vk::DeviceOrHostAddressConstKHR { device_address: iaddr });
             let geom = vk::AccelerationStructureGeometryKHR::default()
                 .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
                 .flags(vk::GeometryFlagsKHR::OPAQUE)
@@ -1620,6 +1649,8 @@ pub extern "system" fn Java_actrt_NativeBridge_buildBlas(
             });
             gpu.device.destroy_buffer(sb, None);
             gpu.device.free_memory(sm, None);
+            gpu.device.destroy_buffer(ibuf, None);
+            gpu.device.free_memory(imem, None);
             if rc.is_err() {
                 loader.destroy_acceleration_structure(accel, None);
                 gpu.device.destroy_buffer(ab, None);
