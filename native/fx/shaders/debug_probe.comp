@@ -1,0 +1,22 @@
+#version 460 core
+// 探针通道：把 binding 1 的中心像素原样写到每个输出像素。
+// 用途是从 Java 侧读回一个已知位置的采样值，验证纹理内容（例如兼容包写入的法线）。
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) buffer OutBuf { vec4 outColor[]; } o;
+layout(binding = 1) uniform sampler2D scene;
+layout(push_constant) uniform PC {
+    ivec4 size;
+    float time;
+    int depthValid;
+    int depthW;
+    int depthH;
+    int pad;
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.size.x || p.y >= pc.size.y) return;
+    // uv 固定取中心，输出像素彼此相同，读回第一个像素即可
+    o.outColor[p.y * pc.size.x + p.x] = texture(scene, vec2(0.5));
+}

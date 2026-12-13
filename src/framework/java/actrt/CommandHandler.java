@@ -31,6 +31,12 @@ public final class CommandHandler extends CommandBase {
     @Override
     public void execute(net.minecraft.server.MinecraftServer server, ICommandSender sender,
                         String[] args) throws CommandException {
+        if (args.length > 0 && "normal".equalsIgnoreCase(args[0])) {
+            String r = probeNormal();
+            sender.sendMessage(new TextComponentString(r));
+            System.out.println("[actrt] " + r);
+            return;
+        }
         String out = selfTest();
         sender.sendMessage(new TextComponentString(out));
         System.out.println("[ActiniumRT] " + out);
@@ -43,6 +49,33 @@ public final class CommandHandler extends CommandBase {
             if (b.get(i) != 0) sum++;
         }
         return sum;
+    }
+
+    /**
+     * 用探针通道（内置第三个 pass）采样 Iris 法线纹理的中心像素，
+     * 把 0..1 编码解回 -1..1，用于确认 colortex1 里确实是法线而不是空数据。
+     */
+    private static String probeNormal() {
+        try {
+            int tex = DepthAccess.irisNormalTexture();
+            if (tex <= 0) return "法线纹理不可用（Iris 管线未活动或兼容包未加载）";
+            int w = 4, h = 4;
+            java.nio.ByteBuffer scene = java.nio.ByteBuffer.allocateDirect(w * h * 4);
+            java.nio.ByteBuffer out = java.nio.ByteBuffer.allocateDirect(w * h * 4);
+            NativeBridge.bindTexture(0, tex);
+            int b = NativeBridge.beginFrame(w, h, scene, null, 0, 0);
+            int p = NativeBridge.framePass(2, w, h, 0.0f);
+            int e = NativeBridge.endFrame(w, h, out);
+            int wait = NativeBridge.waitReadback(w, h, out);
+            NativeBridge.bindTexture(0, 0);
+            float r = (out.get(0) & 0xFF) / 255f;
+            float g = (out.get(1) & 0xFF) / 255f;
+            float bl = (out.get(2) & 0xFF) / 255f;
+            return String.format("法线中心 tex=%d rc=%d/%d/%d wait=%d 解码=(%.2f,%.2f,%.2f)",
+                    tex, b, p, e, wait, r * 2 - 1, g * 2 - 1, bl * 2 - 1);
+        } catch (Throwable t) {
+            return "法线探针失败: " + t;
+        }
     }
 
     private String selfTest() {
