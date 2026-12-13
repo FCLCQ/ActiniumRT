@@ -1288,9 +1288,14 @@ pub extern "system" fn Java_actrt_NativeBridge_createBuffer(
     let mut g = GPU.lock().unwrap();
     match g.0.as_mut() {
         Some(gpu) => unsafe {
-            match gpu.buffer(size as u64,
-                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST
-                    | vk::BufferUsageFlags::TRANSFER_SRC,
+            // 加 SHADER_DEVICE_ADDRESS：BLAS 的顶点数据与 TLAS 的实例都通过设备地址引用，
+            // 没有这个用法取到的地址无效，构建出来的加速结构是空的（射线全部落空）。
+            let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
+            if gpu.as_loader.is_some() {
+                usage |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+            }
+            match gpu.buffer(size as u64, usage,
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT) {
                 Ok((b, m)) => {
                     if let Some((ob, om, _)) = gpu.resources.remove(&(id as u32)) {
