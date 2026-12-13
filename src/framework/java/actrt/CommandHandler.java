@@ -32,7 +32,16 @@ public final class CommandHandler extends CommandBase {
     public void execute(net.minecraft.server.MinecraftServer server, ICommandSender sender,
                         String[] args) throws CommandException {
         if (args.length > 0 && "shadow".equalsIgnoreCase(args[0])) {
-            boolean run = args.length > 1 && "run".equalsIgnoreCase(args[1]);
+            // 暂时禁用：加速结构的查询路径在 Adreno 750 上不可用，重复运行会挂起游戏。
+            // 详见 docs/STATUS.md 的"加速结构调查"一节。确认修复前不要放开。
+            String r = "阴影探针已禁用：加速结构构建成功但 ray_query 永不命中，重复运行会挂起。"
+                    + "详见 docs/STATUS.md";
+            sender.sendMessage(new TextComponentString(r));
+            System.out.println("[actrt] " + r);
+            return;
+        }
+        if (false) {
+            boolean run = false;
             String r = runShadowProbe(run);
             sender.sendMessage(new TextComponentString(r));
             System.out.println("[actrt] " + r);
