@@ -110,7 +110,10 @@ public final class NativeBridge {
     /** 结束一帧：提交一次并延迟读回。 */
     public static native int endFrame(int width, int height, ByteBuffer out);
 
-    /** 是否启用了 validation layer（由环境变量 ACTRT_VALIDATION=1 开启）。 */
+    /** 设置校验开关；需在 init() 之前调用。 */
+    public static native int setValidation(int on);
+
+    /** 是否启用了 validation layer（由 ACTRT_VALIDATION=1 或 -Dactrt.validation=1 开启）。 */
     public static native int validationEnabled();
 
     /** 最近若干条 validation 消息，换行分隔。 */

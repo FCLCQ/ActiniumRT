@@ -19,6 +19,11 @@ public final class ActiniumRt {
     @Mod.EventHandler
     public void preInit(FMLPreInitializationEvent event) {
         if (event.getSide() != Side.CLIENT) return;
+        // 校验层开关：JVM 参数优先（安卓启动器里环境变量未必能传到 JVM）
+        if ("1".equals(System.getProperty("actrt.validation")) || "1".equals(System.getenv("ACTRT_VALIDATION"))) {
+            NativeBridge.setValidation(1);
+            System.out.println("[actrt] validation requested");
+        }
         boolean loaded = NativeBridge.ensureLoaded();
         System.out.println("[ActiniumRT] preInit loaded=" + loaded
                 + (loaded ? "" : " err=" + NativeBridge.error()));

@@ -26,6 +26,12 @@ fn log(msg: &str) {
 /// 描述符数组的槽位数：binding 0（存储缓冲）与 binding 1（采样纹理）各 4 个。
 const SLOTS: u32 = 4;
 
+/// 由 Java 侧设置的校验开关（0/1）；与 ACTRT_VALIDATION 环境变量取或。
+static VALIDATION_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 诊断：环境变量是否被读到、驱动是否提供该层。
+static VALIDATION_ENV_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static VALIDATION_LAYER_FOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// validation layer 的消息（最多保留 32 条），供 validationLog() 读取。
 static VALIDATION_MSGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
@@ -168,13 +174,17 @@ impl Gpu {
             .application_name(CStr::from_bytes_with_nul(b"actrt\0").unwrap())
             .api_version(vk::make_api_version(0, 1, 1, 0));
         // 开发期校验层：设置 ACTRT_VALIDATION=1 时启用，消息由 validationLog() 取回
-        let want_validation = std::env::var("ACTRT_VALIDATION").map(|v| v == "1").unwrap_or(false);
+        let env_want = std::env::var("ACTRT_VALIDATION").map(|v| v == "1").unwrap_or(false);
+        VALIDATION_ENV_SEEN.store(env_want, std::sync::atomic::Ordering::Relaxed);
+        let want_validation = env_want
+            || VALIDATION_FLAG.load(std::sync::atomic::Ordering::Relaxed);
         let available_layers = entry.enumerate_instance_layer_properties().unwrap_or_default();
         let has_validation = available_layers.iter().any(|l| {
             CStr::from_ptr(l.layer_name.as_ptr()).to_string_lossy() == "VK_LAYER_KHRONOS_validation"
         });
         let mut inst_layers: Vec<*const std::os::raw::c_char> = Vec::new();
         let mut inst_exts2: Vec<*const std::os::raw::c_char> = Vec::new();
+        VALIDATION_LAYER_FOUND.store(has_validation, std::sync::atomic::Ordering::Relaxed);
         let validation_on = want_validation && has_validation;
         if validation_on {
             inst_layers.push(b"VK_LAYER_KHRONOS_validation\0".as_ptr() as *const _);
@@ -228,6 +238,10 @@ impl Gpu {
             if exts.iter().any(|e| e == "VK_KHR_ray_query") { flags.push("rayQueryUsable"); }
             info.push_str(" features="); info.push_str(&flags.join(","));
         }
+        info.push_str(&format!(" valEnv={} valLayer={} valFlag={}",
+            VALIDATION_ENV_SEEN.load(std::sync::atomic::Ordering::Relaxed) as u8,
+            VALIDATION_LAYER_FOUND.load(std::sync::atomic::Ordering::Relaxed) as u8,
+            VALIDATION_FLAG.load(std::sync::atomic::Ordering::Relaxed) as u8));
         info.push_str(&format!(" exts={} tsPeriod={} tsCompute={}", exts.len(),
             props.limits.timestamp_period,
             props.limits.timestamp_compute_and_graphics == vk::TRUE));
@@ -968,6 +982,15 @@ pub extern "system" fn Java_actrt_NativeBridge_endFrame(
         },
         None => 5,
     }
+}
+
+/// 设置校验开关（0/1）。Java 侧在 init 之前调用。
+#[no_mangle]
+pub extern "system" fn Java_actrt_NativeBridge_setValidation(
+    _env: *mut c_void, _this: *mut c_void, on: i32,
+) -> i32 {
+    VALIDATION_FLAG.store(on != 0, std::sync::atomic::Ordering::Relaxed);
+    (on != 0) as i32
 }
 
 /// 是否启用了 validation layer。
