@@ -119,6 +119,9 @@ public final class NativeBridge {
     /** 读回链路状态：pending、last_n、fence 状态、计时缓冲前两项。 */
     public static native String readbackDebug();
 
+    /** 等待待处理的读回完成并取出结果；0 成功、1 无待处理、4 超时。 */
+    public static native int waitReadback(int width, int height, ByteBuffer out);
+
     /** 上一帧各通道的 GPU 微秒，写入 u32 数组；返回实际写入数量。 */
     public static native int passTimings(ByteBuffer outMicros, int count);
 

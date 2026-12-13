@@ -972,6 +972,38 @@ pub extern "system" fn Java_actrt_NativeBridge_validationLog(
     unsafe { new_string_utf(env, &text) }
 }
 
+/// 等待待处理的读回槽位完成并读取结果。返回 0 表示成功，1 表示没有待处理数据，
+/// 4 表示等待超时。调用方拿到的就是最近一帧的输出。
+#[no_mangle]
+pub extern "system" fn Java_actrt_NativeBridge_waitReadback(
+    env: *mut c_void, _this: *mut c_void, w: i32, h: i32, out_obj: *mut c_void,
+) -> i32 {
+    if w <= 0 || h <= 0 { return 2; }
+    let out = unsafe { direct_addr(env, out_obj) };
+    if out.is_null() { return 3; }
+    let n = (w as usize) * (h as usize);
+    let bytes = { let g = GPU.lock().unwrap();
+        match g.0.as_ref() { Some(gpu) if gpu.out_format == 1 => n * 16, _ => n * 4 } };
+    let buf = unsafe { std::slice::from_raw_parts_mut(out as *mut u8, bytes) };
+    let mut g = GPU.lock().unwrap();
+    match g.0.as_mut() {
+        Some(gpu) => unsafe {
+            for slot in 0..2usize {
+                if !gpu.pending[slot] || gpu.fence[slot] == vk::Fence::null() { continue; }
+                if gpu.device.wait_for_fences(&[gpu.fence[slot]], true, 100_000_000).is_err() {
+                    return 4;
+                }
+                gpu.device.reset_fences(&[gpu.fence[slot]]).ok();
+                gpu.read_slot(slot, buf, n);
+                gpu.pending[slot] = false;
+                return 0;
+            }
+            1
+        },
+        None => 5,
+    }
+}
+
 /// 读回链路状态：pending 标记、last_n、两个 fence 的状态、计时缓冲前两项。
 #[no_mangle]
 pub extern "system" fn Java_actrt_NativeBridge_readbackDebug(

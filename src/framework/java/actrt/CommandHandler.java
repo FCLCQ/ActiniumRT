@@ -102,11 +102,13 @@ public final class CommandHandler extends CommandBase {
             r1 |= NativeBridge.framePass(0, fw, fh, 0.0f);
             r2 |= NativeBridge.framePass(1, fw, fh, 0.0f);
             e |= NativeBridge.endFrame(fw, fh, outBuf);
+            int w = NativeBridge.waitReadback(fw, fh, outBuf);
             int n = NativeBridge.passTimings(timings, 8);
             t.append(" frame=").append(b).append('/').append(r1).append('/')
              .append(r2).append('/').append(e)
              .append(" gpuUs=").append(n > 0 ? timings.getInt(0) : -1)
              .append(" outSum=").append(outSum(outBuf))
+             .append(" wait=").append(w)
              .append(" rb=").append(NativeBridge.readbackDebug())
              .append(" val=").append(NativeBridge.validationEnabled());
             // 槽位测试放在帧测试之后：槽 0 必须指向输出缓冲，否则着色器写到别处
