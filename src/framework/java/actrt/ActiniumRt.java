@@ -19,15 +19,16 @@ public final class ActiniumRt {
     @Mod.EventHandler
     public void preInit(FMLPreInitializationEvent event) {
         if (event.getSide() != Side.CLIENT) return;
-        // 校验层开关：JVM 参数优先（安卓启动器里环境变量未必能传到 JVM）
-        if ("1".equals(System.getProperty("actrt.validation")) || "1".equals(System.getenv("ACTRT_VALIDATION"))) {
-            NativeBridge.setValidation(1);
-            System.out.println("[actrt] validation requested");
-        }
         boolean loaded = NativeBridge.ensureLoaded();
         System.out.println("[ActiniumRT] preInit loaded=" + loaded
                 + (loaded ? "" : " err=" + NativeBridge.error()));
         if (loaded) {
+            // 校验层开关必须在原生库加载之后、设备创建之前设置
+            if ("1".equals(System.getProperty("actrt.validation"))
+                    || "1".equals(System.getenv("ACTRT_VALIDATION"))) {
+                NativeBridge.setValidation(1);
+                System.out.println("[actrt] validation requested");
+            }
             int rc = NativeBridge.init();
             System.out.println("[ActiniumRT] init rc=" + rc
                     + (rc == 0 ? " dev=" + NativeBridge.deviceInfo() : ""));
