@@ -27,6 +27,9 @@ public final class DepthAccess {
     private static Method getDepthNoHand;
     private static Method getDepthNoTranslucents;
     private static Method getDepth;
+    /** colortex1 的世界空间法线纹理（兼容包写入）。 */
+    private static Method getRenderTargetByIndex;
+    private static final Map<Class<?>, Method> MAIN_TEXTURE = new HashMap<>();
     private static final Map<Class<?>, Method> TEXTURE_ID = new HashMap<>();
 
     private DepthAccess() {}
@@ -50,6 +53,37 @@ public final class DepthAccess {
                 if (id > 0) return id;
             }
             return textureId(getDepth.invoke(targets));
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    /**
+     * 当前 Iris 的 colortex1 纹理 id——兼容包把世界空间法线写在这里。
+     * 兼容包未加载、或该附件不存在时返回 0。
+     */
+    public static int irisNormalTexture() {
+        if (!resolved) resolve();
+        if (failed || getRenderTargetByIndex == null) return 0;
+        try {
+            Object pipelineManager = pipelineManagerField.get(null);
+            if (pipelineManager == null) return 0;
+            Object pipe = getPipeline.invoke(pipelineManager);
+            if (pipe == null || !pipe.getClass().getName().endsWith("DeferredWorldRenderingPipeline")) {
+                return 0;
+            }
+            Object targets = getRenderTargets.invoke(pipe);
+            if (targets == null) return 0;
+            Object rt = getRenderTargetByIndex.invoke(targets, 1);
+            if (rt == null) return 0;
+            Method m = MAIN_TEXTURE.get(rt.getClass());
+            if (m == null) {
+                m = rt.getClass().getMethod("getMainTexture");
+                m.setAccessible(true);
+                MAIN_TEXTURE.put(rt.getClass(), m);
+            }
+            Object id = m.invoke(rt);
+            return id instanceof Integer ? (Integer) id : 0;
         } catch (Throwable ignored) {
             return 0;
         }
@@ -86,6 +120,7 @@ public final class DepthAccess {
             getDepthNoHand = targets.getMethod("getDepthTextureNoHand");
             getDepthNoTranslucents = targets.getMethod("getDepthTextureNoTranslucents");
             getDepth = targets.getMethod("getDepthTexture");
+            getRenderTargetByIndex = targets.getMethod("get", int.class);
         } catch (Throwable t) {
             failed = true;
             if (!logged) {
