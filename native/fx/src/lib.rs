@@ -27,6 +27,9 @@ fn log(msg: &str) {
 const SLOTS: u32 = 4;
 
 /// 由 Java 侧设置的校验开关（0/1）；与 ACTRT_VALIDATION 环境变量取或。
+/// 自定义 Vulkan ICD（例如 Turnip）：在 dlopen 之前写入 VK_ICD_FILENAMES。
+static ICD_JSON: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 /// 加速结构构建诊断：尺寸、实例数、顶点/索引设备地址、AS 地址。
 static ACCEL_DEBUG: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
@@ -201,6 +204,11 @@ impl Gpu {
         let has_validation = available_layers.iter().any(|l| {
             CStr::from_ptr(l.layer_name.as_ptr()).to_string_lossy() == "VK_LAYER_KHRONOS_validation"
         });
+        if let Ok(slot) = ICD_JSON.lock() {
+            if let Some(p) = slot.as_ref() {
+                std::env::set_var("VK_ICD_FILENAMES", p);
+            }
+        }
         let mut inst_layers: Vec<*const std::os::raw::c_char> = Vec::new();
         let mut inst_exts2: Vec<*const std::os::raw::c_char> = Vec::new();
         VALIDATION_LAYER_FOUND.store(has_validation, std::sync::atomic::Ordering::Relaxed);
@@ -1047,6 +1055,32 @@ pub extern "system" fn Java_actrt_NativeBridge_checkLog(
     let msgs = CHECK_LOG.lock().map(|l| l.join("; ")).unwrap_or_default();
     let txt = if n == 0 { "0".to_string() } else { format!("{}: {}", n, msgs) };
     unsafe { new_string_utf(env, &txt) }
+}
+
+/// 设置自定义 Vulkan ICD json 的绝对路径；需在 init() 之前调用。
+#[no_mangle]
+pub extern "system" fn Java_actrt_NativeBridge_setVulkanIcd(
+    env: *mut c_void, _this: *mut c_void, jstr: *mut c_void,
+) -> i32 {
+    if env.is_null() || jstr.is_null() { return 0; }
+    unsafe {
+        let table = *(env as *mut *mut *mut c_void);
+        let get: unsafe extern "system" fn(*mut c_void, *mut c_void) -> *const std::os::raw::c_char =
+            std::mem::transmute(*table.add(169));
+        let rel: unsafe extern "system" fn(*mut c_void, *mut c_void, *const std::os::raw::c_char) =
+            std::mem::transmute(*table.add(170));
+        let cstr = get(env, jstr);
+        if cstr.is_null() { return 0; }
+        let path = CStr::from_ptr(cstr).to_string_lossy().to_string();
+        rel(env, jstr, cstr);
+        let ok = std::path::Path::new(&path).is_file();
+        log(&format!("ICD json: {} 存在={}", path, ok));
+        if ok {
+            if let Ok(mut slot) = ICD_JSON.lock() { *slot = Some(path); }
+            return 1;
+        }
+        0
+    }
 }
 
 /// 最近一次加速结构构建的诊断信息。

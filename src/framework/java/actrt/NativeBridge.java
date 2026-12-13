@@ -113,6 +113,9 @@ public final class NativeBridge {
     /** 设置校验开关；需在 init() 之前调用。 */
     public static native int setValidation(int on);
 
+    /** 设置自定义 Vulkan ICD json 路径（例如 Turnip）；需在 init() 之前调用，返回 1 表示已接受。 */
+    public static native int setVulkanIcd(String path);
+
     /** 最近一次加速结构构建的诊断信息（BLAS/TLAS 尺寸、实例数、设备地址）。 */
     public static native String accelDebug();
 

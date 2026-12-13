@@ -29,6 +29,20 @@ public final class ActiniumRt {
                 NativeBridge.setValidation(1);
                 System.out.println("[actrt] validation requested");
             }
+            // 若之前用 /actrt turnip 准备过自定义驱动，这里在建设备之前启用它
+            try {
+                java.io.File icdTxt = new java.io.File(
+                        java.io.File.listRoots()[0], "/storage/emulated/0/FCL/.minecraft/actrt-turnip/icd.txt");
+                if (icdTxt.isFile()) {
+                    String p = new String(java.nio.file.Files.readAllBytes(icdTxt.toPath()),
+                            java.nio.charset.StandardCharsets.UTF_8).trim();
+                    if (!p.isEmpty() && NativeBridge.setVulkanIcd(p) == 1) {
+                        System.out.println("[actrt] 使用自定义 Vulkan ICD: " + p);
+                    }
+                }
+            } catch (Throwable t) {
+                System.out.println("[actrt] 读取 ICD 配置失败: " + t);
+            }
             int rc = NativeBridge.init();
             System.out.println("[ActiniumRT] init rc=" + rc
                     + (rc == 0 ? " dev=" + NativeBridge.deviceInfo() : ""));
