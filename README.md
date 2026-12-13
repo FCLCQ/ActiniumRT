@@ -30,11 +30,23 @@ Minecraft 1.12.2（Outlands + Actinium）上的 **Vulkan compute 效果框架**�
 进游戏执行 `/actrt fw`：
 
 ```
-框架: loaded=true initRc=0 passes=2 accel=1 rayQuery=1 live0=0 dev=device=...
-自检: buffer=0 upload=0 bind=0 tex=0/0/0 blas=0 inst=0/0 tlas=0 bindAs=0 live=13
+框架: loaded=true initRc=0 passes=3 accel=1 rayQuery=1 live0=0 dev=device=Adreno (TM) 750 ...
+自检: buffer=0 upload=0 bind=0 tex=0/0/0 tex2=0/0/0 blas=0 inst=0/0 tlas=0
+      bindAs=0 frame=0/0/0/0 gpuUs=12 outSum=64 wait=0 val=0 checks=0 norm=95 slots=3 live=27
 ```
 
 返回码全为 0 表示缓冲、纹理、BLAS、TLAS、绑定与泄漏检查都通过。
+
+## 现状与已知限制
+
+0.1.0 只包含框架，不含任何效果。调试期的探针（阴影射线、附件读回）已全部移除，
+命令面只剩 `/actrt`（状态）与 `/actrt fw`（自检）。
+
+加速结构与 `ray_query` 在 Adreno 750 / 驱动 512.762.1 上**不可用**：
+BLAS/TLAS 构建返回成功、尺寸与设备地址都正常，但查询恒不命中，重复运行会挂起 GPU。
+七项假设（设备地址用法、内存类型、索引三角形、描述符写入、句柄生命周期、相机矩阵、
+场景复杂度）逐一实测排除，设备又缺少 `VK_LAYER_KHRONOS_validation`，无法继续定位。
+完整记录见 `docs/STATUS.md`。
 
 ## 构建
 

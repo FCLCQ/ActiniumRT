@@ -86,3 +86,28 @@
 
 设备无 `VK_LAYER_KHRONOS_validation`（`valLayer=0`），`ray_query` 静默失败不产生任何
 错误信息，缺少继续定位的手段；若将来有 validation layer 或可复现的桌面环境，应在此重查。
+
+## 兼容性验证：Actinium beta-0.2.0
+
+2026-12-13 实测，实例升级到 Actinium `beta-0.2.0` 后框架自检全绿：
+
+```
+框架: loaded=true initRc=0 passes=3 accel=1 rayQuery=1 live0=0
+自检: buffer=0 upload=0 bind=0 tex=0/0/0 tex2=0/0/0 blas=0 inst=0/0 tlas=0
+      bindAs=0 frame=0/0/0/0 gpuUs=13 outSum=64 wait=0 val=0 checks=0 norm=97 slots=3 live=27
+```
+
+`norm=97` 说明深度纹理 ID 仍能取到，反射链路未断。逐项核对 0.2.0 的二进制：
+
+| 反射目标 | 状态 |
+|---|---|
+| `Iris.pipelineManager`（private static） | 存在 |
+| `PipelineManager.getPipelineNullable()` | 存在 |
+| `DeferredWorldRenderingPipeline.getRenderTargets()`（private） | 存在 |
+| `RenderTargets.get(int)` / `getDepthTexture*()` | 存在 |
+| `IRenderTargetExt.iris$getDepthTextureId()` | 存在 |
+| `GLStateManager.glGetTexImage(…, ByteBuffer)` | 存在 |
+
+0.2.0 中值得关注的新增：`feat(api): register third-party video options`（第三方可以把
+自己的选项注册进 Actinium 的视频设置界面），以及 `feat(debugger)` 把调试产物隔离成
+可选插件——方向与本框架"删掉 readbackDebug"的取舍一致。
