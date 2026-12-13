@@ -122,9 +122,6 @@ public final class NativeBridge {
     /** 最近若干条 validation 消息，换行分隔。 */
     public static native String validationLog();
 
-    /** 读回链路状态：pending、last_n、fence 状态、计时缓冲前两项。 */
-    public static native String readbackDebug();
-
     /** 等待待处理的读回完成并取出结果；0 成功、1 无待处理、4 超时。 */
     public static native int waitReadback(int width, int height, ByteBuffer out);
 

@@ -109,7 +109,6 @@ public final class CommandHandler extends CommandBase {
              .append(" gpuUs=").append(n > 0 ? timings.getInt(0) : -1)
              .append(" outSum=").append(outSum(outBuf))
              .append(" wait=").append(w)
-             .append(" rb=").append(NativeBridge.readbackDebug())
              .append(" val=").append(NativeBridge.validationEnabled())
              .append(" checks=").append(NativeBridge.checkLog());
             // 槽位测试放在帧测试之后：槽 0 必须指向输出缓冲，否则着色器写到别处

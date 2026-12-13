@@ -29,7 +29,6 @@
 | `deviceInfo()` | 设备名、厂商、API 版本、类型、驱动版本、特性 |
 | `lastTimings()` | 高 32 位 dispatch 微秒，低 32 位提交与检查微秒 |
 | `validationEnabled()` / `validationLog()` | 是否启用 validation layer 与最近的消息 |
-| `readbackDebug()` | 读回链路内部状态（排障用） |
 | `createBuffer(id, size)` | 创建通用存储缓冲，可读写、可从 CPU 上传 |
 | `uploadBuffer(id, ByteBuffer, size)` | 覆盖写入缓冲内容 |
 | `bindBuffer(slot, id)` | 把缓冲接到通道的 binding 0 或 binding 3；0 恢复默认 |
