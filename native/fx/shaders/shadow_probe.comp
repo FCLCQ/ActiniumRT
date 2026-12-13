@@ -50,19 +50,23 @@ void main() {
     rayQueryInitializeEXT(rq, scene, gl_RayFlagsOpaqueEXT, 0xFF, eye, 0.05, dir, far);
     while (rayQueryProceedEXT(rq)) { rayQueryConfirmIntersectionEXT(rq); }
 
-    float vis = 1.0;
+    // 输出编码（避免用负数，RGBA8 会把负值截断成 0 而与"遮挡"混淆）：
+    //   r = 1 表示主射线命中
+    //   g = 1 表示主射线命中后阴影射线也命中（被遮挡）
+    //   b = 主射线命中距离 / 100，未命中为 0
     bool hit = rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+    bool occluded = false;
+    float t = 0.0;
     if (hit) {
-        vec3 pos = rayQueryGetIntersectionTEXT(rq, true) * dir + eye;
+        t = rayQueryGetIntersectionTEXT(rq, true);
+        vec3 pos = eye + dir * t;
         rayQueryEXT sq;
-        rayQueryInitializeEXT(sq, scene, gl_RayFlagsOpaqueEXT, 0xFF, pos + sun * 0.02, 0.02, sun, 60.0);
+        rayQueryInitializeEXT(sq, scene, gl_RayFlagsOpaqueEXT, 0xFF,
+                              pos + sun * 0.05, 0.05, sun, 60.0);
         while (rayQueryProceedEXT(sq)) { rayQueryConfirmIntersectionEXT(sq); }
-        if (rayQueryGetIntersectionTypeEXT(sq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
-            vis = 0.0;   // 被遮挡
-        }
-    } else {
-        vis = -1.0;      // 天空：没有命中，单独标记，便于统计
+        occluded = rayQueryGetIntersectionTypeEXT(sq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
     }
 
-    slots[0].v[p.y * pc.size.x + p.x] = vec4(vis, 0.0, 0.0, 1.0);
+    slots[0].v[p.y * pc.size.x + p.x] =
+        vec4(hit ? 1.0 : 0.0, occluded ? 1.0 : 0.0, clamp(t / 100.0, 0.0, 1.0), 1.0);
 }

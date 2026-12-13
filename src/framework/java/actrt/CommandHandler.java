@@ -128,15 +128,23 @@ public final class CommandHandler extends CommandBase {
         if (mc.getRenderViewEntity() == null) return "没有可用的相机实体";
         net.minecraft.util.math.Vec3d eye = mc.getRenderViewEntity()
                 .getPositionEyes(mc.getRenderPartialTicks());
-        float partial = mc.getRenderPartialTicks();
         net.minecraft.entity.Entity cam = mc.getRenderViewEntity();
-        float yaw = cam.prevRotationYaw + (cam.rotationYaw - cam.prevRotationYaw) * partial;
-        float pitch = cam.prevRotationPitch + (cam.rotationPitch - cam.prevRotationPitch) * partial;
-        double ry = Math.toRadians(yaw), rp = Math.toRadians(pitch);
-        double cy = Math.cos(ry), sy = Math.sin(ry), cp = Math.cos(rp), sp = Math.sin(rp);
-        float[] fwd = {(float) (-sy * cp), (float) sp, (float) (-cy * cp)};
-        float[] right = {(float) cy, 0f, (float) -sy};
-        float[] up = {(float) (sy * sp), (float) cp, (float) (cy * sp)};
+        float partial = mc.getRenderPartialTicks();
+        // 直接用游戏自己的视线向量，避免 yaw/pitch 的符号约定再次出错
+        net.minecraft.util.math.Vec3d look = cam.getLook(partial);
+        double lx = look.x, ly = look.y, lz = look.z;
+        double len = Math.sqrt(lx * lx + ly * ly + lz * lz);
+        if (len < 1e-6) return "视线向量无效";
+        lx /= len; ly /= len; lz /= len;
+        // right = forward × worldUp，up = right × forward，得到正交基
+        double rx = -lz, rz = lx;              // cross(fwd, (0,1,0)) 的 y 分量为 0
+        double rl = Math.sqrt(rx * rx + rz * rz);
+        if (rl < 1e-6) { rx = 1; rz = 0; rl = 1; }
+        rx /= rl; rz /= rl;
+        double ux = -ly * rz, uy = lz * rx - lx * rz, uz = ly * rx;
+        float[] fwd = {(float) lx, (float) ly, (float) lz};
+        float[] right = {(float) rx, 0f, (float) rz};
+        float[] up = {(float) ux, (float) uy, (float) uz};
         float fov = mc.gameSettings.fovSetting;
         if (fov < 30f) fov = 70f;
         float tanY = (float) Math.tan(Math.toRadians(fov) / 2.0);

@@ -68,7 +68,7 @@ public final class RtShadow {
 
             // 2) 实例网格：以玩家为中心 5x1x5，间距 2 格，避免立方体重叠
             int nx = 5, nz = 5;
-            int count = nx * nz;
+            int count = nx * nz + 1;   // 25 个立方体 + 1 块地面
             ByteBuffer inst = ByteBuffer.allocateDirect(count * 13 * 4).order(ByteOrder.nativeOrder());
             int i = 0;
             for (int a = 0; a < nx; a++) {
@@ -80,6 +80,14 @@ public final class RtShadow {
                     for (int k = 0; k < 12; k++) inst.putFloat(i * 52 + 4 + k * 4, m[k]);
                     i++;
                 }
+            }
+            // 地面：把同一个单位立方体按 80x1x80 缩放并放在脚下，让朝下的射线有东西可打
+            {
+                inst.putFloat(i * 52, BLAS);
+                float gy = (float) Math.floor(ey) - 1.5f;
+                float[] m = {80,0,0, (float) Math.floor(ex), 0,1,0, gy, 0,0,80, (float) Math.floor(ez)};
+                for (int k = 0; k < 12; k++) inst.putFloat(i * 52 + 4 + k * 4, m[k]);
+                i++;
             }
             int t1 = NativeBridge.createBuffer(BUF_INST, inst.capacity());
             int t2 = NativeBridge.uploadBuffer(BUF_INST, inst, inst.capacity());
@@ -137,16 +145,26 @@ public final class RtShadow {
                         .append(" checks=").append(NativeBridge.checkLog()).toString();
             }
 
-            // 5) 统计：0=被遮挡，1=受光，-1=天空
-            int shadowed = 0, lit = 0, sky = 0;
+            // 5) 统计：r=命中, g=遮挡, b=命中距离
+            int hit = 0, occluded = 0, sky = 0;
+            float maxT = 0f, sumT = 0f;
             for (int k = 0; k < w * h; k++) {
-                int v = out.get(k * 4) & 0xFF;
-                if (v == 0) shadowed++; else if (v == 255) lit++; else sky++;
+                int hitByte = out.get(k * 4) & 0xFF;
+                int occByte = out.get(k * 4 + 1) & 0xFF;
+                int tByte = out.get(k * 4 + 2) & 0xFF;
+                if (hitByte == 0) { sky++; continue; }
+                hit++;
+                if (occByte != 0) occluded++;
+                float t = tByte / 255f * 100f;
+                if (t > maxT) maxT = t;
+                sumT += t;
             }
             int total = w * h;
-            return String.format("%s 实例=%d 像素=%d 受光=%d(%.1f%%) 遮挡=%d(%.1f%%) 天空=%d(%.1f%%)",
-                    "阴影探针", count, total, lit, 100.0 * lit / total,
-                    shadowed, 100.0 * shadowed / total, sky, 100.0 * sky / total);
+            return String.format("%s 实例=%d 像素=%d 命中=%d(%.1f%%) 其中遮挡=%d(%.1f%%) "
+                            + "未命中(天空)=%d 平均距离=%.1f 最远=%.1f",
+                    "阴影探针", count, total, hit, 100.0 * hit / total,
+                    occluded, 100.0 * occluded / Math.max(1, total), sky,
+                    hit > 0 ? sumT / hit : 0f, maxT);
         } catch (Throwable t) {
             return "阴影探针失败: " + t;
         }
