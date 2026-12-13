@@ -22,6 +22,17 @@ public final class RtShadow {
 
     private RtShadow() {}
 
+    /** 最简场景：两块三角形组成的水平面（y=0 平面，边长 100），用于排除一切几何复杂度。 */
+    private static ByteBuffer floorQuad() {
+        float[] v = {
+                -50f, 0f, -50f,   50f, 0f, -50f,   50f, 0f, 50f,
+                -50f, 0f, -50f,   50f, 0f,  50f,  -50f, 0f, 50f,
+        };
+        ByteBuffer b = ByteBuffer.allocateDirect(v.length * 4).order(ByteOrder.nativeOrder());
+        b.asFloatBuffer().put(v);
+        return b;
+    }
+
     private static ByteBuffer cube() {
         // 单位立方体（以玩家为中心 ±0.5），12 个三角形、36 个顶点
         float[] c = {
@@ -56,7 +67,7 @@ public final class RtShadow {
         try {
             int w = 64, h = 36;
             // 1) 立方体 BLAS
-            ByteBuffer cbuf = cube();
+            ByteBuffer cbuf = floorQuad();
             int c1 = NativeBridge.createBuffer(BUF_CUBE, cbuf.capacity());
             int c2 = NativeBridge.uploadBuffer(BUF_CUBE, cbuf, cbuf.capacity());
             int vtx = cbuf.capacity() / 12;
@@ -67,8 +78,8 @@ public final class RtShadow {
             }
 
             // 2) 实例网格：以玩家为中心 5x1x5，间距 2 格，避免立方体重叠
-            int nx = 5, nz = 5;
-            int count = nx * nz + 1;   // 25 个立方体 + 1 块地面
+            int count = 1;   // 最简场景：只有一块地面
+            int nx = 0, nz = 0;
             ByteBuffer inst = ByteBuffer.allocateDirect(count * 13 * 4).order(ByteOrder.nativeOrder());
             int i = 0;
             for (int a = 0; a < nx; a++) {
@@ -81,11 +92,11 @@ public final class RtShadow {
                     i++;
                 }
             }
-            // 地面：把同一个单位立方体按 80x1x80 缩放并放在脚下，让朝下的射线有东西可打
+            // 唯一实例：无旋转、无缩放，整体平移到眼睛下方 2 格
             {
                 inst.putFloat(i * 52, BLAS);
-                float gy = (float) Math.floor(ey) - 1.5f;
-                float[] m = {80,0,0, (float) Math.floor(ex), 0,1,0, gy, 0,0,80, (float) Math.floor(ez)};
+                float gy = (float) (ey - 2.0);
+                float[] m = {1,0,0, (float) Math.floor(ex), 0,1,0, gy, 0,0,1, (float) Math.floor(ez)};
                 for (int k = 0; k < 12; k++) inst.putFloat(i * 52 + 4 + k * 4, m[k]);
                 i++;
             }
