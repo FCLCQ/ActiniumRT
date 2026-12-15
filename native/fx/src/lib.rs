@@ -570,6 +570,10 @@ impl Gpu {
                 writes.push(vk::WriteDescriptorSet::default()
                     .dst_set(self.desc_set).dst_binding(2)
                     .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                    // 必须显式设为 1：ash 只会对 buffer_info/image_info 自动设
+                    // descriptor_count，push_next 不会。缺了它写入是空操作，
+                    // 加速结构描述符始终为空，ray_query 永远不命中。
+                    .descriptor_count(1)
                     .push_next(&mut as_info));
             }
         }
