@@ -1,0 +1,78 @@
+#version 460 core
+// 阴影探针：对每个输出像素从相机发射主射线打到场景，再向太阳方向发射一条阴影射线。
+// 用于验证"加速结构 → ray_query → 结果回读"整条链路，不参与正式渲染。
+#extension GL_EXT_ray_query : enable
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0, std430) buffer Slots { vec4 v[]; } slots[4];
+layout(binding = 2) uniform accelerationStructureEXT scene;
+// 槽 1：相机参数（按 vec4 读，不依赖矩阵，避免投影/求逆出错）
+//   v[0] = 眼睛位置, w = 最大距离
+//   v[1] = 前方向,   w = tan(水平半视角)
+//   v[2] = 右方向,   w = tan(垂直半视角)
+//   v[3] = 上方向,   w = 太阳方向来源标记（不使用）
+//   v[4] = 太阳方向, w = 保留
+
+
+layout(push_constant) uniform PC {
+    ivec4 size;
+    float time;
+    int depthValid;
+    int depthW;
+    int depthH;
+    int pad;
+} pc;
+
+vec3 rayDir(ivec2 p) {
+    vec2 uv = (vec2(p) + 0.5) / vec2(pc.size.xy);
+    vec2 ndc = uv * 2.0 - 1.0;
+    vec3 fwd = slots[1].v[1].xyz;
+    vec3 right = slots[1].v[2].xyz;
+    vec3 up = slots[1].v[3].xyz;
+    float thx = slots[1].v[1].w;
+    float thy = slots[1].v[2].w;
+    return normalize(fwd + right * (ndc.x * thx) + up * (ndc.y * thy));
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.size.x || p.y >= pc.size.y) return;
+
+    vec3 eye = slots[1].v[0].xyz;
+    vec3 sun = normalize(slots[1].v[4].xyz);
+    float far = slots[1].v[0].w > 0.0 ? slots[1].v[0].w : 100.0;
+
+    // 诊断模式：固定从眼睛上方 5 格竖直向下打一条射线，彻底排除相机矩阵/朝向的影响。
+    // 若这条射线也打不到地面，说明加速结构绑定或实例变换有问题，而不是射线数学。
+    vec3 originFixed = eye + vec3(0.0, 5.0, 0.0);
+    vec3 dir = vec3(0.0, -1.0, 0.0);
+
+    // 主射线：找最近的可见表面
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, scene, 0, 0xFF, originFixed, 0.05, dir, 20.0);
+    while (rayQueryProceedEXT(rq)) {}
+
+    // 输出编码（避免用负数，RGBA8 会把负值截断成 0 而与"遮挡"混淆）：
+    //   r = 1 表示主射线命中
+    //   g = 1 表示主射线命中后阴影射线也命中（被遮挡）
+    //   b = 主射线命中距离 / 100，未命中为 0
+    bool hit = rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+    bool occluded = false;
+    float t = 0.0;
+    if (hit) {
+        t = rayQueryGetIntersectionTEXT(rq, true);
+        vec3 pos = originFixed + dir * t;
+        rayQueryEXT sq;
+        rayQueryInitializeEXT(sq, scene, gl_RayFlagsTerminateOnFirstHitEXT, 0xFF,
+                              pos + sun * 0.05, 0.05, sun, 60.0);
+        while (rayQueryProceedEXT(sq)) {}
+        occluded = rayQueryGetIntersectionTypeEXT(sq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+    }
+
+    slots[0].v[p.y * pc.size.x + p.x] =
+        // b 在未命中时写 1.0：既表示"天空"，也作为"着色器确实执行过"的标记，
+        // 与"输出缓冲完全没被写"（全 0）区分开。
+        vec4(hit ? 1.0 : 0.0, occluded ? 1.0 : 0.0,
+             hit ? clamp(t / 100.0, 0.0, 1.0) : 1.0, 1.0);
+}

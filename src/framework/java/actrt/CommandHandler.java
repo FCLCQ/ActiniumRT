@@ -31,6 +31,12 @@ public final class CommandHandler extends CommandBase {
     @Override
     public void execute(net.minecraft.server.MinecraftServer server, ICommandSender sender,
                         String[] args) throws CommandException {
+        if (args.length > 0 && "shadow".equalsIgnoreCase(args[0])) {
+            String r = runShadowProbe();
+            sender.sendMessage(new TextComponentString(r));
+            System.out.println("[actrt] " + r);
+            return;
+        }
         if (!"fw".equalsIgnoreCase(args[0])) {
             String usage = "未知子命令 " + args[0] + "；用法 /actrt fw";
             sender.sendMessage(new TextComponentString(usage));
@@ -52,6 +58,34 @@ public final class CommandHandler extends CommandBase {
     }
 
 
+
+    /** 取相机与眼睛位置，跑一次阴影探针。 */
+    private static String runShadowProbe() {
+        net.minecraft.client.Minecraft mc = net.minecraft.client.Minecraft.getMinecraft();
+        if (mc.getRenderViewEntity() == null) return "没有可用的相机实体";
+        net.minecraft.util.math.Vec3d eye = mc.getRenderViewEntity()
+                .getPositionEyes(mc.getRenderPartialTicks());
+        float partial = mc.getRenderPartialTicks();
+        net.minecraft.entity.Entity cam = mc.getRenderViewEntity();
+        net.minecraft.util.math.Vec3d look = cam.getLook(partial);
+        double lx = look.x, ly = look.y, lz = look.z;
+        double len = Math.sqrt(lx * lx + ly * ly + lz * lz);
+        if (len < 1e-6) return "视线向量无效";
+        lx /= len; ly /= len; lz /= len;
+        double rx = -lz, rz = lx;
+        double rl = Math.sqrt(rx * rx + rz * rz);
+        if (rl < 1e-6) { rx = 1; rz = 0; rl = 1; }
+        rx /= rl; rz /= rl;
+        double ux = -ly * rz, uy = lz * rx - lx * rz, uz = ly * rx;
+        float[] fwd = {(float) lx, (float) ly, (float) lz};
+        float[] right = {(float) rx, 0f, (float) rz};
+        float[] up = {(float) ux, (float) uy, (float) uz};
+        float fov = mc.gameSettings.fovSetting;
+        if (fov < 30f) fov = 70f;
+        float tanY = (float) Math.tan(Math.toRadians(fov) / 2.0);
+        float aspect = (float) mc.displayWidth / Math.max(1, mc.displayHeight);
+        return RtShadow.probe(eye.x, eye.y, eye.z, fwd, right, up, tanY * aspect, tanY, true);
+    }
 
     private String selfTest() {
         StringBuilder r = new StringBuilder("框架: ");

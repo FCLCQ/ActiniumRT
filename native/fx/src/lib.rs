@@ -349,10 +349,11 @@ impl Gpu {
         // 编译和磁盘缓存共用同一个 cache 实例：每个 pass 新建 cache 会让保存的
         // 文件失去意义（它从未记录过已编译的 PSO）。
         let cache = Self::load_cache(&device);
-        let blobs: [&[u8]; 3] = [
+        let blobs: [&[u8]; 4] = [
             include_bytes!("../shaders/effect.spv"),
             include_bytes!("../shaders/pass_vignette.spv"),
             include_bytes!("../shaders/debug_probe.spv"),
+            include_bytes!("../shaders/shadow_probe.spv"),
         ];
         for i in 0..blobs.len() {
             let mut spv = std::io::Cursor::new(blobs[i]);
@@ -569,6 +570,10 @@ impl Gpu {
                 writes.push(vk::WriteDescriptorSet::default()
                     .dst_set(self.desc_set).dst_binding(2)
                     .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                    // 必须显式设为 1：ash 只对 buffer_info/image_info 自动设
+                    // descriptor_count，push_next 不会；默认 0 时写入是空操作，
+                    // 加速结构描述符始终为空，ray_query 永远不命中。
+                    .descriptor_count(1)
                     .push_next(&mut as_info));
             }
         }
@@ -1357,8 +1362,8 @@ pub extern "system" fn Java_actrt_NativeBridge_createBuffer(
             if gpu.as_loader.is_some() {
                 usage |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
             }
-            match gpu.buffer(size as u64, usage,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT) {
+            // DEVICE_LOCAL：加速结构构建输入需要在设备本地内存
+            match gpu.buffer(size as u64, usage, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
                 Ok((b, m)) => {
                     if let Some((ob, om, _)) = gpu.resources.remove(&(id as u32)) {
                         gpu.device.destroy_buffer(ob, None);
@@ -1387,20 +1392,34 @@ pub extern "system" fn Java_actrt_NativeBridge_uploadBuffer(
     let mut g = GPU.lock().unwrap();
     match g.0.as_mut() {
         Some(gpu) => unsafe {
-            match gpu.resources.get(&(id as u32)) {
-                Some((_, mem, cap)) => {
-                    let n = (size as u64).min(*cap);
-                    match gpu.device.map_memory(*mem, 0, n, vk::MemoryMapFlags::empty()) {
-                        Ok(dst) => {
-                            std::ptr::copy_nonoverlapping(ptr as *const u8, dst as *mut u8, n as usize);
-                            gpu.device.unmap_memory(*mem);
-                            0
-                        }
-                        Err(_) => 4,
-                    }
+            let target = match gpu.resources.get(&(id as u32)) {
+                Some((b, _, cap)) => (*b, (size as u64).min(*cap)),
+                None => return 6,
+            };
+            let (dst_buf, n) = target;
+            let (sb, sm) = match gpu.buffer(n,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT) {
+                Ok(v) => v, Err(_) => return 4,
+            };
+            match gpu.device.map_memory(sm, 0, n, vk::MemoryMapFlags::empty()) {
+                Ok(dst) => {
+                    std::ptr::copy_nonoverlapping(ptr as *const u8, dst as *mut u8, n as usize);
+                    gpu.device.unmap_memory(sm);
                 }
-                None => 6,
+                Err(_) => {
+                    gpu.device.destroy_buffer(sb, None);
+                    gpu.device.free_memory(sm, None);
+                    return 4;
+                }
             }
+            let rc = gpu.submit_now(|cb| {
+                gpu.device.cmd_copy_buffer(cb, sb, dst_buf, &[vk::BufferCopy::default().size(n)]);
+            });
+            gpu.device.destroy_buffer(sb, None);
+            gpu.device.free_memory(sm, None);
+            if rc.is_err() { return 4; }
+            0
         },
         None => 5,
     }
