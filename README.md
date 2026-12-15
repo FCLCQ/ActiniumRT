@@ -39,14 +39,19 @@ Minecraft 1.12.2（Outlands + Actinium）上的 **Vulkan compute 效果框架**�
 
 ## 现状与已知限制
 
-0.1.0 只包含框架，不含任何效果。调试期的探针（阴影射线、附件读回）已全部移除，
-命令面只剩 `/actrt`（状态）与 `/actrt fw`（自检）。
+0.1.1 起，加速结构与 `ray_query` 已验证可用（官方 Qualcomm 驱动 / Adreno 750）：
 
-加速结构与 `ray_query` 在 Adreno 750 / 驱动 512.762.1 上**不可用**：
-BLAS/TLAS 构建返回成功、尺寸与设备地址都正常，但查询恒不命中，重复运行会挂起 GPU。
-七项假设（设备地址用法、内存类型、索引三角形、描述符写入、句柄生命周期、相机矩阵、
-场景复杂度）逐一实测排除，设备又缺少 `VK_LAYER_KHRONOS_validation`，无法继续定位。
-完整记录见 `docs/STATUS.md`。
+| 环境 | 命中 | 平均距离 |
+|---|---|---|
+| 26.4 Fabric | 2304/2304 | 9.80（几何预期 10） |
+| 1.12.2 Outlands | 2304/2304 | 6.7（几何预期 6.7） |
+
+此前的"驱动不支持 ray_query"结论是**误判**。真正原因是框架写入加速结构描述符时漏了
+`descriptor_count(1)`：ash 只对 `buffer_info`/`image_info` 自动设置，`push_next` 不会，
+默认值 0 时那次写入被驱动忽略，binding 2 从未真正写入。完整调查记录见 `docs/STATUS.md`。
+
+0.1.1 仍不含具体效果（阴影/AO/反射），效果将并入同一个 jar。命令面：
+`/actrt`（状态）、`/actrt fw`（自检）、`/actrt shadow run`（光追探针）。
 
 ## 构建
 
