@@ -1,6 +1,6 @@
 plugins {
     // 26.x 线用原生 loom（无 remap 后缀），依赖一律走 implementation（非 1.x 时代的 mod 依赖配置）。
-    id 'net.fabricmc.fabric-loom' version "1.17.21"
+    id 'net.fabricmc.fabric-loom' version "1.19.7"
     id 'maven-publish'
 }
 
