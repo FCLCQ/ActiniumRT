@@ -12,7 +12,7 @@ import net.minecraftforge.fml.relauncher.Side;
  * <p>当前只承载框架：加载原生库、初始化 Vulkan 设备、注册 {@code /actrt} 命令用于自检。
  * 具体效果（光追等）会在框架之上重写后并入本构件。
  */
-@Mod(modid = "actrt", name = "ActiniumRT", version = "0.1.0",
+@Mod(modid = "actrt", name = "ActiniumRT", version = "0.1.1",
         acceptedMinecraftVersions = "[1.12.2]", clientSideOnly = true)
 public final class ActiniumRt {
 
