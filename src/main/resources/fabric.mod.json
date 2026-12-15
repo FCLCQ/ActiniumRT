@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "actrt",
+  "version": "${version}",
+  "name": "actrt",
+  "description": "actrt Fabric mod",
+  "authors": ["YourName"],
+  "license": "MIT",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["actrt.Actrt"],
+    "client": ["actrt.Actrt"]
+  },
+  "depends": {
+    "fabricloader": ">=0.20.1",
+    "minecraft": "~26.4",
+    "java": ">=25",
+    "fabric-api": "*"
+  }
+}

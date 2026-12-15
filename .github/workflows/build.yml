@@ -1,0 +1,38 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: 安装 glslang
+        run: sudo apt-get update && sudo apt-get install -y glslang-tools
+      - name: 编译着色器与原生库
+        run: |
+          for f in native/fx/shaders/*.comp; do
+            glslangValidator -V --target-env vulkan1.2 -o "${f%.comp}.spv" "$f"
+          done
+          ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-${ANDROID_NDK:-}}}"
+          cc="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$cc"
+          cd native
+          cargo build --release -p actrt-native --target aarch64-linux-android
+          mkdir -p ../src/main/resources/assets/actrt/native/arm64-v8a
+          cp target/aarch64-linux-android/release/libactrt.so ../src/main/resources/assets/actrt/native/arm64-v8a/
+      - name: 回写原生库
+        run: |
+          git config user.name "ci-bot"
+          git config user.email "ci-bot@users.noreply.github.com"
+          git add -A src/main/resources/assets/actrt/native
+          git commit -m "chore(native): 更新 CI 构建的原生库" || true
+          git push
