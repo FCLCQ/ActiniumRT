@@ -3,7 +3,9 @@
   "package": "actrt.mixin",
   "compatibilityLevel": "JAVA_21",
   "client": [
-    "FrontendGpuDeviceAccessor"
+    "FrontendGpuDeviceAccessor",
+    "VulkanBackendMixin",
+    "VulkanDeviceAccessor"
   ],
   "injectors": {
     "defaultRequire": 1

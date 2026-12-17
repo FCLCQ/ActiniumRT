@@ -27,6 +27,8 @@ public final class ProbeDevice {
             if (!(backend instanceof VulkanDevice vd)) {
                 return sb.append("\n（不是 Vulkan 后端）").toString();
             }
+            sb.append("\n已启用特性集: ")
+              .append(((actrt.mixin.VulkanDeviceAccessor) vd).actrt$getEnabledFeatures());
             VkDevice vk = vd.vkDevice();
             VulkanInstance inst = vd.instance();
             VkInstance vki = inst.vkInstance();
