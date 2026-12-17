@@ -33,6 +33,9 @@ static ICD_JSON: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// 借用的外部设备句柄：(VkInstance, VkPhysicalDevice, VkDevice, VkQueue, 队列族)。
 static EXTERNAL: std::sync::Mutex<Option<(u64, u64, u64, u64, u32)>> = std::sync::Mutex::new(None);
 
+/// 借用的外部图像视图：每槽位一个 VkImageView 原始地址（0 表示该槽未借用）。
+static EXTERNAL_VIEWS: std::sync::Mutex<[u64; 4]> = std::sync::Mutex::new([0; 4]);
+
 /// 加速结构构建诊断：尺寸、实例数、顶点/索引设备地址、AS 地址。
 static ACCEL_DEBUG: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
@@ -102,6 +105,8 @@ struct Gpu {
     scene_view: vk::ImageView,
     scene_mem: vk::DeviceMemory,
     scene_sampler: vk::Sampler,
+    /// 外部图像视图的采样器：最近邻 + clamp（深度格式通常不支持线性过滤）
+    ext_sampler: vk::Sampler,
     scene_w: u32,
     scene_h: u32,
     scene_staging: vk::Buffer,
@@ -272,6 +277,7 @@ impl Gpu {
                  read_buf: vk::Buffer::null(), read_mem: vk::DeviceMemory::null(), cap: 0,
                  scene_img: vk::Image::null(), scene_view: vk::ImageView::null(),
                  scene_mem: vk::DeviceMemory::null(), scene_sampler: vk::Sampler::null(),
+                 ext_sampler: vk::Sampler::null(),
                  scene_w: 0, scene_h: 0,
                  scene_staging: vk::Buffer::null(), scene_staging_mem: vk::DeviceMemory::null(),
                  depth_buf: vk::Buffer::null(), depth_mem: vk::DeviceMemory::null(), depth_cap: 0,
@@ -303,6 +309,11 @@ impl Gpu {
         }
         gpu.dummy_depth = db;
         gpu.dummy_depth_mem = dm;
+        gpu.ext_sampler = gpu.device.create_sampler(&vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::NEAREST).min_filter(vk::Filter::NEAREST)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE), None)
+            .map_err(|e| format!("ext sampler {:?}", e))?;
         Ok(gpu)
     }
 
@@ -591,11 +602,18 @@ impl Gpu {
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .buffer_info(&bufs)];
         let mut imgs: Vec<vk::DescriptorImageInfo> = Vec::with_capacity(SLOTS as usize);
+        let ext_views = EXTERNAL_VIEWS.lock().map(|v| *v).unwrap_or([0; 4]);
         for slot in 0..SLOTS {
             let id = self.bound_textures[slot as usize];
-            let (view, samp) = match self.textures.get(&id) {
-                Some(t) if id != 0 => (t.1, t.5),
-                _ => (self.scene_view, self.scene_sampler),
+            let (view, samp) = if ext_views[slot as usize] != 0 {
+                // 借用外部图像视图（例如游戏自己的深度纹理）：采样器用框架自己的
+                use ash::vk::Handle;
+                (vk::ImageView::from_raw(ext_views[slot as usize]), self.ext_sampler)
+            } else {
+                match self.textures.get(&id) {
+                    Some(t) if id != 0 => (t.1, t.5),
+                    _ => (self.scene_view, self.scene_sampler),
+                }
             };
             imgs.push(vk::DescriptorImageInfo::default()
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
@@ -994,6 +1012,7 @@ impl Drop for Gpu {
             if self.scene_view != vk::ImageView::null() { dev.destroy_image_view(self.scene_view, None); }
             if self.scene_mem != vk::DeviceMemory::null() { dev.free_memory(self.scene_mem, None); }
             if self.scene_sampler != vk::Sampler::null() { dev.destroy_sampler(self.scene_sampler, None); }
+            if self.ext_sampler != vk::Sampler::null() { dev.destroy_sampler(self.ext_sampler, None); }
             if self.desc_pool != vk::DescriptorPool::null() { dev.destroy_descriptor_pool(self.desc_pool, None); }
             if self.layout != vk::DescriptorSetLayout::null() { dev.destroy_descriptor_set_layout(self.layout, None); }
             if self.pipe_layout != vk::PipelineLayout::null() { dev.destroy_pipeline_layout(self.pipe_layout, None); }
@@ -1106,6 +1125,24 @@ pub extern "system" fn Java_actrt_NativeBridge_checkLog(
     let msgs = CHECK_LOG.lock().map(|l| l.join("; ")).unwrap_or_default();
     let txt = if n == 0 { "0".to_string() } else { format!("{}: {}", n, msgs) };
     unsafe { new_string_utf(env, &txt) }
+}
+
+/// 把外部图像视图绑到采样器槽位（例如游戏主渲染目标的深度图）。
+/// 传 0 表示解除借用、回落到框架自己的纹理。
+#[no_mangle]
+pub extern "system" fn Java_actrt_NativeBridge_bindExternalTexture(
+    _env: *mut c_void, _this: *mut c_void, slot: i32, view: i64,
+) -> i32 {
+    if slot < 0 || slot as u32 >= SLOTS { return 2; }
+    if let Ok(mut v) = EXTERNAL_VIEWS.lock() { v[slot as usize] = view.max(0) as u64; }
+    let mut g = GPU.lock().unwrap();
+    match g.0.as_mut() {
+        Some(gpu) => {
+            if gpu.cap > 0 { let n = gpu.cap; let _ = unsafe { gpu.rewrite_all_slots(n) }; }
+            0
+        }
+        None => 5,
+    }
 }
 
 /// 登记外部（借用的）Vulkan 设备句柄；需在 init() 之前调用。

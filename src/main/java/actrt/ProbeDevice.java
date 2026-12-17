@@ -9,6 +9,7 @@ import org.lwjgl.PointerBuffer;
 import org.lwjgl.vulkan.*;
 import org.lwjgl.system.MemoryStack;
 
+import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
@@ -42,6 +43,42 @@ public final class ProbeDevice {
             }
         } catch (Throwable t) {
             return "异常: " + t;
+        }
+    }
+
+    /** 读游戏主渲染目标的深度纹理：把它绑到采样器槽 0，跑一次探针通道看中心像素。 */
+    public static String probeGameDepth() {
+        try {
+            var mc = net.minecraft.client.Minecraft.getInstance();
+            var rt = mc.gameRenderer.mainRenderTarget();
+            if (rt == null) return "没有主渲染目标";
+            var depthView = rt.getDepthTextureView();
+            if (depthView == null) return "主渲染目标没有深度视图";
+            if (!(depthView instanceof com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView v)) {
+                return "不是 Vulkan 纹理视图: " + depthView.getClass().getName();
+            }
+            long view = v.vkImageView();
+            int w = rt.width, h = rt.height;
+            int rc = NativeBridge.bindExternalTexture(0, view);
+            if (rc != 0) return "绑定外部纹理失败 rc=" + rc;
+            int pw = 64, ph = 36;
+            ByteBuffer scene = ByteBuffer.allocateDirect(pw * ph * 4);
+            ByteBuffer out = ByteBuffer.allocateDirect(pw * ph * 4);
+            int b0 = NativeBridge.beginFrame(pw, ph, scene, null, 0, 0);
+            int p0 = NativeBridge.framePass(2, pw, ph, 0f);
+            int e0 = NativeBridge.endFrame(pw, ph, out);
+            int wt = NativeBridge.waitReadback(pw, ph, out);
+            NativeBridge.bindExternalTexture(0, 0);
+            if (b0 != 0 || p0 != 0 || e0 != 0 || wt != 0) {
+                return "深度探针帧失败 " + b0 + "/" + p0 + "/" + e0 + "/" + wt;
+            }
+            int i = (ph / 2 * pw + pw / 2) * 4;
+            int r = out.get(i) & 0xFF, g = out.get(i + 1) & 0xFF, b = out.get(i + 2) & 0xFF,
+                a = out.get(i + 3) & 0xFF;
+            return String.format("深度视图=0x%x 目标=%dx%d 中心像素=(%d,%d,%d,%d) 解码=(%.3f,%.3f,%.3f,%.3f)",
+                    view, w, h, r, g, b, a, r / 255f, g / 255f, b / 255f, a / 255f);
+        } catch (Throwable t) {
+            return "深度探针异常: " + t;
         }
     }
 

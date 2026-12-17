@@ -113,6 +113,9 @@ public final class NativeBridge {
     /** 设置校验开关；需在 init() 之前调用。 */
     public static native int setValidation(int on);
 
+    /** 把外部图像视图（VkImageView 地址）绑到采样器槽位；0 表示解除。 */
+    public static native int bindExternalTexture(int slot, long view);
+
     /** 登记外部（借用的）Vulkan 设备句柄：VkInstance、VkPhysicalDevice、VkDevice、VkQueue 地址与队列族。 */
     public static native int setExternalDevice(long instance, long phys, long device, long queue, int queueFamily);
 

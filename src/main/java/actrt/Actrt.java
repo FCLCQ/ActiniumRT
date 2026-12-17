@@ -52,6 +52,11 @@ public class Actrt implements ModInitializer, ClientModInitializer {
                     Files.write(new File("/storage/emulated/0/FCL/.minecraft/actrt-game.txt").toPath(),
                             out2.getBytes(StandardCharsets.UTF_8));
                     LOGGER.info("[actrt] 游戏设备自检: {}", out2);
+                    // 读游戏主渲染目标的深度纹理
+                    String depth = ProbeDevice.probeGameDepth();
+                    Files.write(new File("/storage/emulated/0/FCL/.minecraft/actrt-depth.txt").toPath(),
+                            depth.getBytes(StandardCharsets.UTF_8));
+                    LOGGER.info("[actrt] 深度探针: {}", depth);
                 }
             } catch (Throwable t) {
                 LOGGER.warn("[actrt] 借用设备失败: {}", t.toString());
