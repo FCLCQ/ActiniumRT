@@ -5,6 +5,8 @@ import net.fabricmc.api.ModInitializer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -15,6 +17,9 @@ public class Actrt implements ModInitializer, ClientModInitializer {
     public static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
     private static final File RESULT = new File(
             "/storage/emulated/0/FCL/.minecraft/actrt-probe.txt");
+    private static final File DEVICE = new File(
+            "/storage/emulated/0/FCL/.minecraft/actrt-device.txt");
+    private static boolean deviceProbed;
 
     @Override
     public void onInitialize() {
@@ -38,5 +43,17 @@ public class Actrt implements ModInitializer, ClientModInitializer {
             Files.write(RESULT.toPath(), out.getBytes(StandardCharsets.UTF_8));
         } catch (Throwable ignored) {
         }
+        // 设备就绪后（客户端首帧）再打探游戏 Vulkan 设备：这是阶段一，只读不写
+        ClientTickEvents.END_CLIENT_TICK.register(client -> {
+            if (deviceProbed) return;
+            String r = ProbeDevice.probe();
+            if (r.contains("尚未就绪")) return;
+            deviceProbed = true;
+            LOGGER.info("[actrt] {}", r);
+            try {
+                Files.write(DEVICE.toPath(), r.getBytes(StandardCharsets.UTF_8));
+            } catch (Throwable ignored) {
+            }
+        });
     }
 }
