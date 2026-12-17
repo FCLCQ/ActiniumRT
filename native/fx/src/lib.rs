@@ -30,6 +30,9 @@ const SLOTS: u32 = 4;
 /// 自定义 Vulkan ICD（例如 Turnip）：在 dlopen 之前写入 VK_ICD_FILENAMES。
 static ICD_JSON: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+/// 借用的外部设备句柄：(VkInstance, VkPhysicalDevice, VkDevice, VkQueue, 队列族)。
+static EXTERNAL: std::sync::Mutex<Option<(u64, u64, u64, u64, u32)>> = std::sync::Mutex::new(None);
+
 /// 加速结构构建诊断：尺寸、实例数、顶点/索引设备地址、AS 地址。
 static ACCEL_DEBUG: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
@@ -128,6 +131,8 @@ struct Gpu {
     destroyed: u32,
     /// 设备摘要：init 时生成一次，供 deviceJson() 返回。
     device_info: String,
+    /// 是否拥有 instance/device（借用游戏的设备时为 false，关闭时不能销毁它们）
+    own: bool,
     /// 加速结构：id -> (as, buffer, memory, device_address)。
     accels: std::collections::HashMap<u32,
         (vk::AccelerationStructureKHR, vk::Buffer, vk::DeviceMemory, u64)>,
@@ -190,8 +195,146 @@ fn mem_type(inst: &ash::Instance, phys: vk::PhysicalDevice, bits: u32, flags: vk
 }
 
 impl Gpu {
+
+    /// 用给定的设备/实例/队列完成剩余建造（描述符、管线、缓存）。
+    /// 自建与外部借用两条路径共用，差别只在入口。
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn assemble(entry: ash::Entry, instance: ash::Instance, device: ash::Device,
+                       phys: vk::PhysicalDevice, queue: vk::Queue, qfam: u32,
+                       mut info: String, has_as: bool, has_rq: bool,
+                       debug_messenger: Option<vk::DebugUtilsMessengerEXT>,
+                       validation_on: bool, own: bool) -> Result<Gpu, String> {
+        let pool = device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(qfam)
+            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(|e| format!("pool: {:?}", e))?;
+
+        let binding = [
+            vk::DescriptorSetLayoutBinding::default().binding(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(SLOTS)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default().binding(1)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).descriptor_count(SLOTS)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default().binding(2)
+                .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR).descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default().binding(3)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        ];
+        let layout = device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding), None)
+            .map_err(|e| format!("dsl: {:?}", e))?;
+        let sizes = [
+            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(SLOTS + 1),
+            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(SLOTS),
+            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR).descriptor_count(1),
+        ];
+        let desc_pool = device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None)
+            .map_err(|e| format!("dpool: {:?}", e))?;
+        let desc_set = device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(desc_pool).set_layouts(&[layout])).map_err(|e| format!("dset: {:?}", e))?[0];
+        let push = vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(128);
+        let pipe_layout = device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(&[layout]).push_constant_ranges(&[push]), None).map_err(|e| format!("pl: {:?}", e))?;
+        let mut shaders: Vec<vk::ShaderModule> = Vec::new();
+        let mut pipelines: Vec<vk::Pipeline> = Vec::new();
+        // 编译和磁盘缓存共用同一个 cache 实例：每个 pass 新建 cache 会让保存的
+        // 文件失去意义（它从未记录过已编译的 PSO）。
+        let cache = Self::load_cache(&device);
+        let blobs: [&[u8]; 4] = [
+            include_bytes!("../shaders/effect.spv"),
+            include_bytes!("../shaders/pass_vignette.spv"),
+            include_bytes!("../shaders/debug_probe.spv"),
+            include_bytes!("../shaders/shadow_probe.spv"),
+        ];
+        for i in 0..blobs.len() {
+            let mut spv = std::io::Cursor::new(blobs[i]);
+            let code = ash::util::read_spv(&mut spv).map_err(|e| format!("spv {}: {:?}", i, e))?;
+            let shader = device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
+                .map_err(|e| format!("shader {}: {:?}", i, e))?;
+            let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE)
+                .module(shader).name(CStr::from_bytes_with_nul(b"main\0").unwrap());
+            let ci = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(pipe_layout)];
+            let p = device.create_compute_pipelines(cache, &ci, None)
+                .map_err(|(_, e)| format!("pipeline {}: {:?}", i, e))?[0];
+            shaders.push(shader);
+            pipelines.push(p);
+        }
+
+        info.push_str(&format!(" as={} rayQuery={}", has_as, has_rq));
+        let as_loader = if has_as {
+            Some(ash::khr::acceleration_structure::Device::new(&instance, &device))
+        } else { None };
+        let mut gpu = Gpu { entry, instance, device, phys, queue, pool, layout, desc_pool, desc_set,
+                 pipe_layout, pipelines, shaders,
+                 out_buf: vk::Buffer::null(), out_mem: vk::DeviceMemory::null(),
+                 read_buf: vk::Buffer::null(), read_mem: vk::DeviceMemory::null(), cap: 0,
+                 scene_img: vk::Image::null(), scene_view: vk::ImageView::null(),
+                 scene_mem: vk::DeviceMemory::null(), scene_sampler: vk::Sampler::null(),
+                 scene_w: 0, scene_h: 0,
+                 scene_staging: vk::Buffer::null(), scene_staging_mem: vk::DeviceMemory::null(),
+                 depth_buf: vk::Buffer::null(), depth_mem: vk::DeviceMemory::null(), depth_cap: 0,
+                 depth_staging: vk::Buffer::null(), depth_staging_mem: vk::DeviceMemory::null(),
+                 dummy_depth: vk::Buffer::null(), dummy_depth_mem: vk::DeviceMemory::null(),
+                 cb: [vk::CommandBuffer::null(); 2], frame_slot: 0,
+                 cb_active: vk::CommandBuffer::null(), fence: [vk::Fence::null(); 2],
+                 read_buf_b: vk::Buffer::null(), read_mem_b: vk::DeviceMemory::null(),
+                 flip: 0, pending: [false; 2], last_n: 0, created: 0, destroyed: 0,
+                 accels: std::collections::HashMap::new(), accel_top: std::collections::HashMap::new(),
+                 bound_accel: 0,
+                 textures: std::collections::HashMap::new(), bound_tex: 0,
+                 bound_buffers: [0; SLOTS as usize], bound_textures: [0; SLOTS as usize],
+                 resources: std::collections::HashMap::new(),
+                 debug_messenger, validation_on,
+                 as_loader, ray_query: has_rq,
+                 frame_open: false, frame_passes: 0, depth_valid: false, query_pool: vk::QueryPool::null(),
+                 pass_us: Vec::new(), pending_passes: [0; 2],
+                 out_format: 0, device_info: info, last_dispatch_us: 0, last_readback_us: 0,
+                 cache, own };
+        // binding 3 必须始终有效：Java 侧没有 depth 时用一个 1 个 float 的零缓冲代替。
+        let (db, dm) = gpu.buffer(4, vk::BufferUsageFlags::STORAGE_BUFFER,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)?;
+        {
+            let ptr = gpu.device.map_memory(dm, 0, 4, vk::MemoryMapFlags::empty())
+                .map_err(|e| format!("dummy depth map: {:?}", e))?;
+            std::ptr::write_bytes(ptr as *mut u8, 0, 4);
+            gpu.device.unmap_memory(dm);
+        }
+        gpu.dummy_depth = db;
+        gpu.dummy_depth_mem = dm;
+        Ok(gpu)
+    }
+
     unsafe fn new() -> Result<Gpu, String> {
         let entry = system_entry()?;
+        // 外部设备模式：不建设备，直接用借用的 instance/device/queue。
+        if let Some((ri, rp, rd, rq, rfam)) = EXTERNAL.lock().ok().and_then(|s| *s) {
+            use ash::vk::Handle;
+            let instance = ash::Instance::load(entry.static_fn(), vk::Instance::from_raw(ri));
+            let device = ash::Device::load(instance.fp_v1_0(), vk::Device::from_raw(rd));
+            let phys = vk::PhysicalDevice::from_raw(rp);
+            let queue = vk::Queue::from_raw(rq);
+            let props = instance.get_physical_device_properties(phys);
+            let name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy();
+            let dev_type = match props.device_type {
+                vk::PhysicalDeviceType::INTEGRATED_GPU => "integrated",
+                vk::PhysicalDeviceType::DISCRETE_GPU => "discrete",
+                vk::PhysicalDeviceType::VIRTUAL_GPU => "virtual",
+                vk::PhysicalDeviceType::CPU => "cpu",
+                _ => "other",
+            };
+            let info = format!(
+                "device={} vendor=0x{:04x} api={}.{}.{} type={} driver=0x{:08x} features=external,qfam={} ext.rayQuery,ext.accelStructure",
+                name, props.vendor_id,
+                vk::api_version_major(props.api_version), vk::api_version_minor(props.api_version),
+                vk::api_version_patch(props.api_version), dev_type, props.driver_version, rfam);
+            log(&format!("device(外部借用): {} api={}.{}.{} qfam={}", name,
+                vk::api_version_major(props.api_version), vk::api_version_minor(props.api_version),
+                vk::api_version_patch(props.api_version), rfam));
+            return Self::assemble(entry, instance, device, phys, queue, rfam, info, true, true,
+                None, false, false);
+        }
         let app = vk::ApplicationInfo::default()
             .application_name(CStr::from_bytes_with_nul(b"actrt\0").unwrap())
             .api_version(vk::make_api_version(0, 1, 1, 0));
@@ -311,106 +454,8 @@ impl Gpu {
         let device = instance.create_device(phys, &dci, None)
             .map_err(|e| format!("device: {:?}", e))?;
         let queue = device.get_device_queue(qfam, 0);
-        let pool = device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(qfam)
-            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(|e| format!("pool: {:?}", e))?;
-
-        let binding = [
-            vk::DescriptorSetLayoutBinding::default().binding(0)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(SLOTS)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
-            vk::DescriptorSetLayoutBinding::default().binding(1)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).descriptor_count(SLOTS)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
-            vk::DescriptorSetLayoutBinding::default().binding(2)
-                .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR).descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
-            vk::DescriptorSetLayoutBinding::default().binding(3)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
-        ];
-        let layout = device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding), None)
-            .map_err(|e| format!("dsl: {:?}", e))?;
-        let sizes = [
-            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(SLOTS + 1),
-            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(SLOTS),
-            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR).descriptor_count(1),
-        ];
-        let desc_pool = device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None)
-            .map_err(|e| format!("dpool: {:?}", e))?;
-        let desc_set = device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(desc_pool).set_layouts(&[layout])).map_err(|e| format!("dset: {:?}", e))?[0];
-        let push = vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(128);
-        let pipe_layout = device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default()
-            .set_layouts(&[layout]).push_constant_ranges(&[push]), None).map_err(|e| format!("pl: {:?}", e))?;
-        let mut shaders: Vec<vk::ShaderModule> = Vec::new();
-        let mut pipelines: Vec<vk::Pipeline> = Vec::new();
-        // 编译和磁盘缓存共用同一个 cache 实例：每个 pass 新建 cache 会让保存的
-        // 文件失去意义（它从未记录过已编译的 PSO）。
-        let cache = Self::load_cache(&device);
-        let blobs: [&[u8]; 4] = [
-            include_bytes!("../shaders/effect.spv"),
-            include_bytes!("../shaders/pass_vignette.spv"),
-            include_bytes!("../shaders/debug_probe.spv"),
-            include_bytes!("../shaders/shadow_probe.spv"),
-        ];
-        for i in 0..blobs.len() {
-            let mut spv = std::io::Cursor::new(blobs[i]);
-            let code = ash::util::read_spv(&mut spv).map_err(|e| format!("spv {}: {:?}", i, e))?;
-            let shader = device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
-                .map_err(|e| format!("shader {}: {:?}", i, e))?;
-            let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE)
-                .module(shader).name(CStr::from_bytes_with_nul(b"main\0").unwrap());
-            let ci = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(pipe_layout)];
-            let p = device.create_compute_pipelines(cache, &ci, None)
-                .map_err(|(_, e)| format!("pipeline {}: {:?}", i, e))?[0];
-            shaders.push(shader);
-            pipelines.push(p);
-        }
-
-        info.push_str(&format!(" as={} rayQuery={}", has_as, has_rq));
-        let as_loader = if has_as {
-            Some(ash::khr::acceleration_structure::Device::new(&instance, &device))
-        } else { None };
-        let mut gpu = Gpu { entry, instance, device, phys, queue, pool, layout, desc_pool, desc_set,
-                 pipe_layout, pipelines, shaders,
-                 out_buf: vk::Buffer::null(), out_mem: vk::DeviceMemory::null(),
-                 read_buf: vk::Buffer::null(), read_mem: vk::DeviceMemory::null(), cap: 0,
-                 scene_img: vk::Image::null(), scene_view: vk::ImageView::null(),
-                 scene_mem: vk::DeviceMemory::null(), scene_sampler: vk::Sampler::null(),
-                 scene_w: 0, scene_h: 0,
-                 scene_staging: vk::Buffer::null(), scene_staging_mem: vk::DeviceMemory::null(),
-                 depth_buf: vk::Buffer::null(), depth_mem: vk::DeviceMemory::null(), depth_cap: 0,
-                 depth_staging: vk::Buffer::null(), depth_staging_mem: vk::DeviceMemory::null(),
-                 dummy_depth: vk::Buffer::null(), dummy_depth_mem: vk::DeviceMemory::null(),
-                 cb: [vk::CommandBuffer::null(); 2], frame_slot: 0,
-                 cb_active: vk::CommandBuffer::null(), fence: [vk::Fence::null(); 2],
-                 read_buf_b: vk::Buffer::null(), read_mem_b: vk::DeviceMemory::null(),
-                 flip: 0, pending: [false; 2], last_n: 0, created: 0, destroyed: 0,
-                 accels: std::collections::HashMap::new(), accel_top: std::collections::HashMap::new(),
-                 bound_accel: 0,
-                 textures: std::collections::HashMap::new(), bound_tex: 0,
-                 bound_buffers: [0; SLOTS as usize], bound_textures: [0; SLOTS as usize],
-                 resources: std::collections::HashMap::new(),
-                 debug_messenger, validation_on,
-                 as_loader, ray_query: has_rq,
-                 frame_open: false, frame_passes: 0, depth_valid: false, query_pool: vk::QueryPool::null(),
-                 pass_us: Vec::new(), pending_passes: [0; 2],
-                 out_format: 0, device_info: info, last_dispatch_us: 0, last_readback_us: 0,
-                 cache };
-        // binding 3 必须始终有效：Java 侧没有 depth 时用一个 1 个 float 的零缓冲代替。
-        let (db, dm) = gpu.buffer(4, vk::BufferUsageFlags::STORAGE_BUFFER,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)?;
-        {
-            let ptr = gpu.device.map_memory(dm, 0, 4, vk::MemoryMapFlags::empty())
-                .map_err(|e| format!("dummy depth map: {:?}", e))?;
-            std::ptr::write_bytes(ptr as *mut u8, 0, 4);
-            gpu.device.unmap_memory(dm);
-        }
-        gpu.dummy_depth = db;
-        gpu.dummy_depth_mem = dm;
-        Ok(gpu)
+        return Self::assemble(entry, instance, device, phys, queue, qfam, info, has_as, has_rq,
+            debug_messenger, validation_on, true);
     }
 
     const CACHE_PATH: &'static str = "config/actrt/pipeline_cache.bin";
@@ -954,8 +999,10 @@ impl Drop for Gpu {
             if self.pipe_layout != vk::PipelineLayout::null() { dev.destroy_pipeline_layout(self.pipe_layout, None); }
             if self.cache != vk::PipelineCache::null() { dev.destroy_pipeline_cache(self.cache, None); }
             dev.destroy_command_pool(self.pool, None);
-            dev.destroy_device(None);
-            self.instance.destroy_instance(None);
+            if self.own {
+                dev.destroy_device(None);
+                self.instance.destroy_instance(None);
+            }
             eprintln!("[actrt] GPU resources released");
         }
     }
@@ -1059,6 +1106,20 @@ pub extern "system" fn Java_actrt_NativeBridge_checkLog(
     let msgs = CHECK_LOG.lock().map(|l| l.join("; ")).unwrap_or_default();
     let txt = if n == 0 { "0".to_string() } else { format!("{}: {}", n, msgs) };
     unsafe { new_string_utf(env, &txt) }
+}
+
+/// 登记外部（借用的）Vulkan 设备句柄；需在 init() 之前调用。
+/// 参数为 VkInstance / VkPhysicalDevice / VkDevice / VkQueue 的原始地址与队列族索引。
+#[no_mangle]
+pub extern "system" fn Java_actrt_NativeBridge_setExternalDevice(
+    _env: *mut c_void, _this: *mut c_void,
+    instance: i64, phys: i64, device: i64, queue: i64, qfam: i32,
+) -> i32 {
+    if instance == 0 || phys == 0 || device == 0 || queue == 0 { return 2; }
+    if let Ok(mut slot) = EXTERNAL.lock() {
+        *slot = Some((instance as u64, phys as u64, device as u64, queue as u64, qfam.max(0) as u32));
+    }
+    1
 }
 
 /// 设置自定义 Vulkan ICD json 的绝对路径；需在 init() 之前调用。

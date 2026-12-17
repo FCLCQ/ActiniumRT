@@ -17,6 +17,34 @@ import static org.lwjgl.system.MemoryStack.stackPush;
 public final class ProbeDevice {
     private ProbeDevice() {}
 
+    /** 阶段三：把游戏设备句柄交给原生框架；返回 "ok ..." 或失败原因。 */
+    public static String attachGameDevice() {
+        try {
+            GpuDevice dev = RenderSystem.tryGetDevice();
+            if (dev == null) return "设备尚未就绪";
+            GpuDeviceBackend backend = ((actrt.mixin.FrontendGpuDeviceAccessor) dev).actrt$getBackend();
+            if (!(backend instanceof VulkanDevice vd)) return "不是 Vulkan 后端";
+            VkDevice vk = vd.vkDevice();
+            VkInstance vki = vd.instance().vkInstance();
+            int[] qfam = new int[1];
+            long qaddr = 0;
+            try (MemoryStack stack = stackPush()) {
+                IntBuffer n = stack.ints(0);
+                VK10.vkEnumeratePhysicalDevices(vki, n, null);
+                PointerBuffer pds = stack.mallocPointer(n.get(0));
+                VK10.vkEnumeratePhysicalDevices(vki, n, pds);
+                long physAddr = pds.get(0);
+                var queue = vd.computeQueue();
+                qaddr = queue.vkQueue().address();
+                qfam[0] = queue.queueFamilyIndex();
+                int rc = NativeBridge.setExternalDevice(vki.address(), physAddr, vk.address(), qaddr, qfam[0]);
+                return "ok rc=" + rc + " device=0x" + Long.toHexString(vk.address()) + " qfam=" + qfam[0];
+            }
+        } catch (Throwable t) {
+            return "异常: " + t;
+        }
+    }
+
     public static String probe() {
         try {
             GpuDevice dev = RenderSystem.tryGetDevice();

@@ -28,22 +28,9 @@ public class Actrt implements ModInitializer, ClientModInitializer {
 
     @Override
     public void onInitializeClient() {
-        String out;
-        try {
-            boolean loaded = NativeBridge.ensureLoaded();
-            int rc = loaded ? NativeBridge.init() : -1;
-            out = "loaded=" + loaded + " initRc=" + rc + " passes=" + NativeBridge.passCount()
-                    + "\n驱动: " + NativeBridge.deviceInfo()
-                    + "\n" + Probe.run();
-        } catch (Throwable t) {
-            out = "启动异常: " + t;
-        }
-        LOGGER.info("[actrt] {}", out);
-        try {
-            Files.write(RESULT.toPath(), out.getBytes(StandardCharsets.UTF_8));
-        } catch (Throwable ignored) {
-        }
-        // 设备就绪后（客户端首帧）再打探游戏 Vulkan 设备：这是阶段一，只读不写
+        // 只加载原生库；设备等游戏的首帧渲染器就绪后再借（见下方 tick 监听）。
+        boolean loaded = NativeBridge.ensureLoaded();
+        LOGGER.info("[actrt] loaded={}", loaded);
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             if (deviceProbed) return;
             String r = ProbeDevice.probe();
@@ -53,6 +40,21 @@ public class Actrt implements ModInitializer, ClientModInitializer {
             try {
                 Files.write(DEVICE.toPath(), r.getBytes(StandardCharsets.UTF_8));
             } catch (Throwable ignored) {
+            }
+            // 阶段三：把游戏的 VkDevice 借给框架，然后在它上面跑一次光追探针
+            try {
+                String attach = ProbeDevice.attachGameDevice();
+                LOGGER.info("[actrt] 借用设备: {}", attach);
+                if (attach.startsWith("ok")) {
+                    int rc = NativeBridge.init();
+                    String out2 = "借用设备 initRc=" + rc + " passes=" + NativeBridge.passCount()
+                            + "\n" + NativeBridge.deviceInfo() + "\n\n" + Probe.run();
+                    Files.write(new File("/storage/emulated/0/FCL/.minecraft/actrt-game.txt").toPath(),
+                            out2.getBytes(StandardCharsets.UTF_8));
+                    LOGGER.info("[actrt] 游戏设备自检: {}", out2);
+                }
+            } catch (Throwable t) {
+                LOGGER.warn("[actrt] 借用设备失败: {}", t.toString());
             }
         });
     }
