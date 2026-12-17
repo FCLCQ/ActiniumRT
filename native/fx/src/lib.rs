@@ -539,7 +539,8 @@ impl Gpu {
             }
             self.device.unmap_memory(src_mem);
         }
-        let passes = self.pending_passes[slot].max(1) as usize;
+        let passes = self.pending_passes[slot] as usize;
+        if passes == 0 { return; }   // 这一帧没记录任何通道：查询从未写入，不能带 WAIT 去读
         let count = passes * 2;
         let mut buf = vec![0u64; count];
         if self.query_pool != vk::QueryPool::null()
@@ -739,7 +740,10 @@ impl Gpu {
             return Err(format!("pass {} out of range ({})", pass, self.pipelines.len()));
         }
         let q = (self.flip as u32) * 32 + self.frame_passes * 2;
-        if q as usize + 1 >= self.pass_us.len() { return Err("too many passes in one frame".into()); }
+        // 上限查查询池容量（64 个查询，每帧每槽 16 个通道×2 点），
+        // 不能查 pass_us.len()：它读回后会被替换成上帧的通道数。
+        const QUERY_POOL_COUNT: u32 = 64;
+        if q + 1 >= QUERY_POOL_COUNT { return Err("too many passes in one frame".into()); }
         let cb = self.cb_active;
         self.device.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, self.query_pool, q);
         if let Err(e) = self.record_dispatch(pass, w, h, time) {
