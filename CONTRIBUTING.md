@@ -75,3 +75,7 @@ PR 只需要过前两个 job，不需要装 Rust 或 NDK。`native-build` 只在
 - 修复渲染问题的 PR 附上复现场景：光影包、分辨率、渲染距离、相关模组，以及 `/actrt fw` 的自检输出
   生成的 `config/actrt-report.json`。
 - 提交信息用 `type(scope): description`，例如 `fix(scene): correct masked plant quads`。
+
+## 质量检查
+
+提交前请按 [`docs/QUALITY.md`](docs/QUALITY.md) 的六层检查走一遍：编译门禁 → 契约检查 → 静态检查 → 运行期断言 → 数值探针 → 回归清单。
