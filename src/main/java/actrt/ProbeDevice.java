@@ -92,11 +92,17 @@ public final class ProbeDevice {
                 return tag + ": 帧失败 " + b0 + "/" + p0 + "/" + e0 + "/" + wt;
             }
             int i = (ph / 2 * pw + pw / 2) * 4;
-            return String.format("%s 视图=0x%x 格式=%s 中心像素=(%d,%d,%d,%d) 解码=(%.3f,%.3f,%.3f,%.3f)",
-                    tag, view, fmt, out.get(i) & 0xFF, out.get(i + 1) & 0xFF,
-                    out.get(i + 2) & 0xFF, out.get(i + 3) & 0xFF,
-                    (out.get(i) & 0xFF) / 255f, (out.get(i + 1) & 0xFF) / 255f,
-                    (out.get(i + 2) & 0xFF) / 255f, (out.get(i + 3) & 0xFF) / 255f);
+            int n = pw * ph, nz = 0, maxv = 0, minv = 255;
+            for (int k = 0; k < n; k++) {
+                int r = out.get(k * 4) & 0xFF;
+                if (r != 0) nz++;
+                if (r > maxv) maxv = r;
+                if (r < minv) minv = r;
+            }
+            return String.format(
+                    "%s 视图=0x%x 格式=%s 中心=(%d,%d,%d) 非零=%d/%d(%.0f%%) 范围=[%d,%d]",
+                    tag, view, fmt, out.get(i) & 0xFF, out.get(i + 1) & 0xFF, out.get(i + 2) & 0xFF,
+                    nz, n, 100.0 * nz / n, minv, maxv);
         } catch (Throwable t) {
             return tag + ": 异常 " + t;
         }
