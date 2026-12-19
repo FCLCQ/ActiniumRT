@@ -59,7 +59,12 @@ public final class ProbeDevice {
             }
             long view = v.vkImageView();
             int w = rt.width, h = rt.height;
-            int rc = NativeBridge.bindExternalTexture(0, view);
+            long image = 0; int aspect = 1;
+            var tex = rt.getDepthTexture();
+            if (tex instanceof com.mojang.renderpearl.backend.vulkan.VulkanGpuTexture vt) image = vt.vkImage();
+            String fmt = tex != null && tex.getFormat() != null ? tex.getFormat().toString() : "";
+            if (fmt.contains("S8") || fmt.contains("STENCIL")) aspect = 3;
+            int rc = NativeBridge.bindExternalTexture(0, view, image, aspect);
             if (rc != 0) return "绑定外部纹理失败 rc=" + rc;
             int pw = 64, ph = 36;
             ByteBuffer scene = ByteBuffer.allocateDirect(pw * ph * 4);
@@ -68,7 +73,7 @@ public final class ProbeDevice {
             int p0 = NativeBridge.framePass(2, pw, ph, 0f);
             int e0 = NativeBridge.endFrame(pw, ph, out);
             int wt = NativeBridge.waitReadback(pw, ph, out);
-            NativeBridge.bindExternalTexture(0, 0);
+            NativeBridge.bindExternalTexture(0, 0, 0, 1);
             if (b0 != 0 || p0 != 0 || e0 != 0 || wt != 0) {
                 return "深度探针帧失败 " + b0 + "/" + p0 + "/" + e0 + "/" + wt;
             }

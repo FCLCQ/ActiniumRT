@@ -114,7 +114,7 @@ public final class NativeBridge {
     public static native int setValidation(int on);
 
     /** 把外部图像视图（VkImageView 地址）绑到采样器槽位；0 表示解除。 */
-    public static native int bindExternalTexture(int slot, long view);
+    public static native int bindExternalTexture(int slot, long view, long image, int aspect);
 
     /** 登记外部（借用的）Vulkan 设备句柄：VkInstance、VkPhysicalDevice、VkDevice、VkQueue 地址与队列族。 */
     public static native int setExternalDevice(long instance, long phys, long device, long queue, int queueFamily);

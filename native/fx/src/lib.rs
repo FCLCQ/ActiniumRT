@@ -35,6 +35,9 @@ static EXTERNAL: std::sync::Mutex<Option<(u64, u64, u64, u64, u32)>> = std::sync
 
 /// 借用的外部图像视图：每槽位一个 VkImageView 原始地址（0 表示该槽未借用）。
 static EXTERNAL_VIEWS: std::sync::Mutex<[u64; 4]> = std::sync::Mutex::new([0; 4]);
+/// 外部图像句柄与 aspect 位（1=depth, 2=stencil），用于采样前做布局转换
+static EXTERNAL_IMAGES: std::sync::Mutex<[u64; 4]> = std::sync::Mutex::new([0; 4]);
+static EXTERNAL_ASPECT: std::sync::Mutex<[u32; 4]> = std::sync::Mutex::new([1; 4]);
 
 /// 加速结构构建诊断：尺寸、实例数、顶点/索引设备地址、AS 地址。
 static ACCEL_DEBUG: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
@@ -616,8 +619,11 @@ impl Gpu {
                     _ => (self.scene_view, self.scene_sampler),
                 }
             };
+            let layout = if ext_views[slot as usize] != 0 {
+                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+            } else { vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL };
             imgs.push(vk::DescriptorImageInfo::default()
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .image_layout(layout)
                 .image_view(view).sampler(samp));
         }
         writes.push(vk::WriteDescriptorSet::default()
@@ -745,6 +751,33 @@ impl Gpu {
         const QUERY_POOL_COUNT: u32 = 64;
         if q + 1 >= QUERY_POOL_COUNT { return Err("too many passes in one frame".into()); }
         let cb = self.cb_active;
+        // 外部图像（例如游戏主渲染目标的深度）在采样前必须转到可采样布局：
+        // 游戏把它留在 DEPTH_STENCIL_ATTACHMENT，直接 sampler2D 读到的是未定义值（实测恒 0）。
+        let ext_images = EXTERNAL_IMAGES.lock().map(|v| *v).unwrap_or([0; 4]);
+        let ext_aspect = EXTERNAL_ASPECT.lock().map(|v| *v).unwrap_or([1; 4]);
+        {
+            use ash::vk::Handle;
+            for si in 0..SLOTS as usize {
+                if ext_images[si] == 0 { continue; }
+                let mut aspect = vk::ImageAspectFlags::DEPTH;
+                if ext_aspect[si] & 2 != 0 { aspect |= vk::ImageAspectFlags::STENCIL; }
+                let bar = vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                    .new_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+                    .src_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(vk::Image::from_raw(ext_images[si]))
+                    .subresource_range(vk::ImageSubresourceRange::default()
+                        .aspect_mask(aspect).base_mip_level(0).level_count(1)
+                        .base_array_layer(0).layer_count(1));
+                self.device.cmd_pipeline_barrier(cb,
+                    vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(), &[], &[], &[bar]);
+            }
+        }
         self.device.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, self.query_pool, q);
         if let Err(e) = self.record_dispatch(pass, w, h, time) {
             note_check(&format!("frame_pass({}) 失败: {}", pass, e));
@@ -1135,10 +1168,12 @@ pub extern "system" fn Java_actrt_NativeBridge_checkLog(
 /// 传 0 表示解除借用、回落到框架自己的纹理。
 #[no_mangle]
 pub extern "system" fn Java_actrt_NativeBridge_bindExternalTexture(
-    _env: *mut c_void, _this: *mut c_void, slot: i32, view: i64,
+    _env: *mut c_void, _this: *mut c_void, slot: i32, view: i64, image: i64, aspect: i32,
 ) -> i32 {
     if slot < 0 || slot as u32 >= SLOTS { return 2; }
     if let Ok(mut v) = EXTERNAL_VIEWS.lock() { v[slot as usize] = view.max(0) as u64; }
+    if let Ok(mut v) = EXTERNAL_IMAGES.lock() { v[slot as usize] = image.max(0) as u64; }
+    if let Ok(mut v) = EXTERNAL_ASPECT.lock() { v[slot as usize] = aspect.max(1) as u32; }
     let mut g = GPU.lock().unwrap();
     match g.0.as_mut() {
         Some(gpu) => {

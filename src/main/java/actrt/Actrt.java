@@ -20,6 +20,7 @@ public class Actrt implements ModInitializer, ClientModInitializer {
     private static final File DEVICE = new File(
             "/storage/emulated/0/FCL/.minecraft/actrt-device.txt");
     private static boolean deviceProbed;
+    private static int depthTicks;
 
     @Override
     public void onInitialize() {
@@ -60,6 +61,20 @@ public class Actrt implements ModInitializer, ClientModInitializer {
                 }
             } catch (Throwable t) {
                 LOGGER.warn("[actrt] 借用设备失败: {}", t.toString());
+            }
+        });
+        // 进入世界后周期性地重跑深度探针（每 120 tick 一次），覆盖 actrt-depth.txt
+        ClientTickEvents.END_CLIENT_TICK.register(client -> {
+            if (!deviceProbed) return;
+            if (++depthTicks < 120) return;
+            depthTicks = 0;
+            try {
+                String depth = ProbeDevice.probeGameDepth();
+                Files.write(new File("/storage/emulated/0/FCL/.minecraft/actrt-depth.txt").toPath(),
+                        depth.getBytes(StandardCharsets.UTF_8));
+                LOGGER.info("[actrt] 深度探针: {}", depth);
+            } catch (Throwable t) {
+                LOGGER.warn("[actrt] 深度探针失败: {}", t.toString());
             }
         });
     }
