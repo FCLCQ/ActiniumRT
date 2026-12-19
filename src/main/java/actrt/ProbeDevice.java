@@ -46,26 +46,40 @@ public final class ProbeDevice {
         }
     }
 
-    /** 读游戏主渲染目标的深度纹理：把它绑到采样器槽 0，跑一次探针通道看中心像素。 */
+    /** 对照采样：颜色纹理与深度纹理各采一次，判断问题出在采样路径还是深度图本身。 */
     public static String probeGameDepth() {
         try {
             var mc = net.minecraft.client.Minecraft.getInstance();
             var rt = mc.gameRenderer.mainRenderTarget();
             if (rt == null) return "没有主渲染目标";
-            var depthView = rt.getDepthTextureView();
-            if (depthView == null) return "主渲染目标没有深度视图";
-            if (!(depthView instanceof com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView v)) {
-                return "不是 Vulkan 纹理视图: " + depthView.getClass().getName();
+            StringBuilder sb = new StringBuilder();
+            sb.append(sampleOne("颜色", rt.getColorTextureView(), rt.getColorTexture(), rt))
+              .append("\n")
+              .append(sampleOne("深度", rt.getDepthTextureView(), rt.getDepthTexture(), rt));
+            return sb.toString();
+        } catch (Throwable t) {
+            return "探针异常: " + t;
+        }
+    }
+
+    private static String sampleOne(String tag, Object viewObj, Object texObj,
+                                    com.mojang.blaze3d.pipeline.RenderTarget rt) {
+        try {
+            if (viewObj == null) return tag + ": 无视图";
+            if (!(viewObj instanceof com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView v)) {
+                return tag + ": 非 Vulkan 视图 " + viewObj.getClass().getName();
             }
             long view = v.vkImageView();
-            int w = rt.width, h = rt.height;
-            long image = 0; int aspect = 1;
-            var tex = rt.getDepthTexture();
-            if (tex instanceof com.mojang.renderpearl.backend.vulkan.VulkanGpuTexture vt) image = vt.vkImage();
-            String fmt = tex != null && tex.getFormat() != null ? tex.getFormat().toString() : "";
-            if (fmt.contains("S8") || fmt.contains("STENCIL")) aspect = 3;
+            long image = 0;
+            int aspect = tag.startsWith("颜色") ? 0 : 1;
+            String fmt = "";
+            if (texObj instanceof com.mojang.renderpearl.backend.vulkan.VulkanGpuTexture vt) {
+                image = vt.vkImage();
+                if (vt.getFormat() != null) fmt = String.valueOf(vt.getFormat());
+                if (!tag.startsWith("颜色") && (fmt.contains("S8") || fmt.contains("STENCIL"))) aspect = 3;
+            }
             int rc = NativeBridge.bindExternalTexture(0, view, image, aspect);
-            if (rc != 0) return "绑定外部纹理失败 rc=" + rc;
+            if (rc != 0) return tag + ": 绑定失败 rc=" + rc;
             int pw = 64, ph = 36;
             ByteBuffer scene = ByteBuffer.allocateDirect(pw * ph * 4);
             ByteBuffer out = ByteBuffer.allocateDirect(pw * ph * 4);
@@ -75,15 +89,16 @@ public final class ProbeDevice {
             int wt = NativeBridge.waitReadback(pw, ph, out);
             NativeBridge.bindExternalTexture(0, 0, 0, 1);
             if (b0 != 0 || p0 != 0 || e0 != 0 || wt != 0) {
-                return "深度探针帧失败 " + b0 + "/" + p0 + "/" + e0 + "/" + wt;
+                return tag + ": 帧失败 " + b0 + "/" + p0 + "/" + e0 + "/" + wt;
             }
             int i = (ph / 2 * pw + pw / 2) * 4;
-            int r = out.get(i) & 0xFF, g = out.get(i + 1) & 0xFF, b = out.get(i + 2) & 0xFF,
-                a = out.get(i + 3) & 0xFF;
-            return String.format("深度视图=0x%x 目标=%dx%d 中心像素=(%d,%d,%d,%d) 解码=(%.3f,%.3f,%.3f,%.3f)",
-                    view, w, h, r, g, b, a, r / 255f, g / 255f, b / 255f, a / 255f);
+            return String.format("%s 视图=0x%x 格式=%s 中心像素=(%d,%d,%d,%d) 解码=(%.3f,%.3f,%.3f,%.3f)",
+                    tag, view, fmt, out.get(i) & 0xFF, out.get(i + 1) & 0xFF,
+                    out.get(i + 2) & 0xFF, out.get(i + 3) & 0xFF,
+                    (out.get(i) & 0xFF) / 255f, (out.get(i + 1) & 0xFF) / 255f,
+                    (out.get(i + 2) & 0xFF) / 255f, (out.get(i + 3) & 0xFF) / 255f);
         } catch (Throwable t) {
-            return "深度探针异常: " + t;
+            return tag + ": 异常 " + t;
         }
     }
 

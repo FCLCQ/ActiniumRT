@@ -619,7 +619,8 @@ impl Gpu {
                     _ => (self.scene_view, self.scene_sampler),
                 }
             };
-            let layout = if ext_views[slot as usize] != 0 {
+            let ext_aspect_code = EXTERNAL_ASPECT.lock().map(|v| v[slot as usize]).unwrap_or(1);
+            let layout = if ext_views[slot as usize] != 0 && ext_aspect_code != 0 {
                 vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
             } else { vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL };
             imgs.push(vk::DescriptorImageInfo::default()
@@ -759,12 +760,24 @@ impl Gpu {
             use ash::vk::Handle;
             for si in 0..SLOTS as usize {
                 if ext_images[si] == 0 { continue; }
-                let mut aspect = vk::ImageAspectFlags::DEPTH;
-                if ext_aspect[si] & 2 != 0 { aspect |= vk::ImageAspectFlags::STENCIL; }
+                // aspect 标志：0 = 颜色（COLOR aspect），1 = 仅深度，3 = 深度+模板
+                let code = ext_aspect[si];
+                let (aspect, old_layout, new_layout, src_mask) = if code == 0 {
+                    (vk::ImageAspectFlags::COLOR,
+                     vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                     vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                } else {
+                    let mut a = vk::ImageAspectFlags::DEPTH;
+                    if code & 2 != 0 { a |= vk::ImageAspectFlags::STENCIL; }
+                    (a, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                     vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                     vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                };
                 let bar = vk::ImageMemoryBarrier::default()
-                    .old_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-                    .new_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)
-                    .src_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                    .old_layout(old_layout)
+                    .new_layout(new_layout)
+                    .src_access_mask(src_mask)
                     .dst_access_mask(vk::AccessFlags::SHADER_READ)
                     .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
