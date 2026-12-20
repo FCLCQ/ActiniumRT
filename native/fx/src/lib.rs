@@ -762,6 +762,7 @@ impl Gpu {
                 if ext_images[si] == 0 { continue; }
                 // aspect 标志：0 = 颜色（COLOR aspect），1 = 仅深度，3 = 深度+模板
                 let code = ext_aspect[si];
+                if code == 4 { continue; }   // 4 = 跳过布局转换（诊断用）
                 let (aspect, old_layout, new_layout, src_mask) = if code == 0 {
                     (vk::ImageAspectFlags::COLOR,
                      vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,

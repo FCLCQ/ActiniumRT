@@ -71,7 +71,7 @@ public final class ProbeDevice {
             }
             long view = v.vkImageView();
             long image = 0;
-            int aspect = tag.startsWith("颜色") ? 0 : 1;
+            int aspect = tag.startsWith("颜色") ? 0 : 4;
             String fmt = "";
             if (texObj instanceof com.mojang.renderpearl.backend.vulkan.VulkanGpuTexture vt) {
                 image = vt.vkImage();
