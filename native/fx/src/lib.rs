@@ -770,7 +770,9 @@ impl Gpu {
                 } else {
                     let mut a = vk::ImageAspectFlags::DEPTH;
                     if code & 2 != 0 { a |= vk::ImageAspectFlags::STENCIL; }
-                    (a, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    // D32_FLOAT 纯深度：渲染后停在 DEPTH_ATTACHMENT_OPTIMAL（Vulkan 1.2 枚举），
+                    // 之前写 DEPTH_STENCIL_ATTACHMENT_OPTIMAL 与实际不符 → 转换未定义、数据被丢。
+                    (a, vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
                      vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
                      vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
                 };
