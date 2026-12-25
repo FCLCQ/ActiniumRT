@@ -2,7 +2,8 @@ name: build
 
 on:
   push:
-    branches: [26.4-Fabric]
+    # 高版本分支随游戏最新版本命名（当前 26.4.1-Fabric）；用通配避免每次改版本都要改工作流
+    branches: ['26.*-Fabric']
   workflow_dispatch:
 
 jobs:
