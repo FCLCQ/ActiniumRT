@@ -356,8 +356,17 @@ impl Gpu {
             .line_width(1.0);
         let compose_multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        // 乘法混合：RGB 结果 = dst * src（片元输出阴影系数），alpha 保持 dst。
+        // 这样合成只压暗真正被遮挡的像素，其余像素完全不变（不再整幅覆盖/压暗）。
         let compose_blend_attach = [vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(false).color_write_mask(vk::ColorComponentFlags::RGBA)];
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::ZERO)
+            .dst_color_blend_factor(vk::BlendFactor::SRC_COLOR)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ZERO)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+            .alpha_blend_op(vk::BlendOp::ADD)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)];
         let compose_blend = vk::PipelineColorBlendStateCreateInfo::default()
             .attachments(&compose_blend_attach);
         let compose_dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];

@@ -2,6 +2,7 @@ package actrt;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.world.level.Level;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
@@ -18,7 +19,7 @@ import java.nio.IntBuffer;
  *   [6..] 体素，非 0 表示遮光（!isAir && isSolidRender）。
  *
  * 只用于光追/体积光的遮挡遍历（DDA），取代为世界几何逐个建 BLAS 的高成本路径。
- * 相机移动超过 8 格或超过 5 秒才重建，避免每帧扫描 26 万格造成卡顿。
+ * 相机移动超过 8 格或超过 15 秒才重建，避免每帧扫描 26 万格造成卡顿。
  */
 public final class VoxelWorld {
     private static final int DIM = 64;
@@ -29,9 +30,13 @@ public final class VoxelWorld {
 
     private static boolean built;
     private static int lastCx, lastCy, lastCz;
+    private static int originX, originY, originZ;
     private static long lastBuildMs;
     private static int bufferId;
     private static boolean createFailed;
+    private static boolean dirty;
+    private static int hotChanges;
+    private static Level lastLevel;
 
     private VoxelWorld() {}
 
@@ -46,8 +51,12 @@ public final class VoxelWorld {
             int cy = (int) Math.floor(cam.y);
             int cz = (int) Math.floor(cam.z);
             long now = System.currentTimeMillis();
-            if (built && Math.abs(cx - lastCx) <= 8 && Math.abs(cy - lastCy) <= 8
-                    && Math.abs(cz - lastCz) <= 8 && now - lastBuildMs < 5000) return;
+            boolean moved = Math.abs(cx - lastCx) > 8 || Math.abs(cy - lastCy) > 8 || Math.abs(cz - lastCz) > 8;
+            if (built && level == lastLevel && !moved && now - lastBuildMs < 15000) {
+                // 相机未移动：把期间发生的方块变化（ClientLevelMixin 标记）上传到 GPU
+                if (dirty) upload(false);
+                return;
+            }
             rebuild(level, cx, cy, cz);
         } catch (Throwable t) {
             Actrt.LOGGER.warn("[actrt] 体素网格更新失败: {}", t.toString());
@@ -60,6 +69,7 @@ public final class VoxelWorld {
         int ox = cx - DIM / 2;
         int oy = cy - DIM / 2;
         int oz = cz - DIM / 2;
+        originX = ox; originY = oy; originZ = oz;
         IntBuffer ib = DATA.asIntBuffer();
         ib.put(0, ox);
         ib.put(1, oy);
@@ -86,13 +96,51 @@ public final class VoxelWorld {
             if (rc != 0) { createFailed = true; Actrt.LOGGER.warn("[actrt] 体素缓冲创建失败 rc={}", rc); return; }
             bufferId = BUFFER_ID;
         }
-        int rc = NativeBridge.uploadBuffer(BUFFER_ID, DATA, BYTES);
-        if (rc != 0) { Actrt.LOGGER.warn("[actrt] 体素缓冲上传失败 rc={}", rc); return; }
         built = true;
         lastCx = cx; lastCy = cy; lastCz = cz;
+        lastLevel = level;
         lastBuildMs = System.currentTimeMillis();
-        Actrt.LOGGER.info("[actrt] 体素网格重建 实心={} 原点=({},{},{}) 耗时={}ms",
-                solid, ox, oy, oz, (System.nanoTime() - t0) / 1_000_000L);
+        dirty = false;
+        hotChanges = 0;
+        if (upload(true)) {
+            Actrt.LOGGER.info("[actrt] 体素网格重建 实心={} 原点=({},{},{}) 耗时={}ms",
+                    solid, ox, oy, oz, (System.nanoTime() - t0) / 1_000_000L);
+        }
+    }
+
+    /** 上传当前 DATA 到 GPU。返回是否成功。 */
+    private static boolean upload(boolean full) {
+        int rc = NativeBridge.uploadBuffer(BUFFER_ID, DATA, BYTES);
+        if (rc != 0) {
+            Actrt.LOGGER.warn("[actrt] 体素缓冲上传失败 rc={}", rc);
+            return false;
+        }
+        if (!full) {
+            Actrt.LOGGER.info("[actrt] 体素热更新 变更={} 格", hotChanges);
+            hotChanges = 0;
+        }
+        dirty = false;
+        return true;
+    }
+
+    /**
+     * 方块变化时立即更新 Java 缓冲里的对应体素，等下一个 tick 上传 GPU。
+     * 由 ClientLevelMixin 在 setBlock / setServerVerifiedBlockState 后调用。
+     */
+    public static void onBlockChanged(BlockPos pos, BlockState state) {
+        if (!built || bufferId == 0 || state == null) return;
+        int x = pos.getX() - originX;
+        int y = pos.getY() - originY;
+        int z = pos.getZ() - originZ;
+        if (x < 0 || y < 0 || z < 0 || x >= DIM || y >= DIM || z >= DIM) return;
+        int v = (!state.isAir() && state.isSolidRender()) ? 1 : 0;
+        int idx = HEADER + (z * DIM + y) * DIM + x;
+        IntBuffer ib = DATA.asIntBuffer();
+        if (ib.get(idx) != v) {
+            ib.put(idx, v);
+            dirty = true;
+            hotChanges++;
+        }
     }
 
     /** 0 表示还没有缓冲。 */
