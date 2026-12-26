@@ -1,0 +1,100 @@
+package actrt;
+
+import com.mojang.blaze3d.pipeline.RenderTarget;
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.renderpearl.backend.vulkan.VulkanGpuTexture;
+import com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView;
+import net.minecraft.client.renderer.state.level.CameraRenderState;
+
+import java.io.File;
+import java.nio.ByteBuffer;
+
+/**
+ * 每帧在世界渲染完成、HUD 清深度之前运行：
+ * 1) 把引擎已记录的渲染命令提交出去；
+ * 2) 在游戏自己的图形队列上运行原生 compute 效果（读主颜色/主深度 + 体素网格）；
+ * 3) 用原生 graphics pass 把结果写回主颜色（合成）。
+ *
+ * 同步等待本帧完成，属于最小可用实现；之后可改为延迟一帧/异步。
+ * 紧急关闭：在 .minecraft 目录放一个 actrt-effect-off 文件。
+ */
+public final class EffectRunner {
+    private static final File OFF_FILE = new File("/storage/emulated/0/FCL/.minecraft/actrt-effect-off");
+    private static final int PASS_WORLD_EFFECT = 4;
+    private static final double SCALE = 0.5;
+    // 与探针保持 64x36：避免每帧在 1x1 与 64x36 之间重建场景上传纹理。
+    private static final int DUMMY_W = 64, DUMMY_H = 36;
+    private static final ByteBuffer DUMMY_SCENE = ByteBuffer.allocateDirect(DUMMY_W * DUMMY_H * 4);
+    private static boolean disabled;
+    private static boolean loggedOn;
+    private static int failCount;
+    private static long lastLogMs;
+
+    private EffectRunner() {}
+
+    public static boolean enabled() {
+        return !disabled && !OFF_FILE.exists() && Actrt.isDeviceReady() && NativeBridge.isAvailable();
+    }
+
+    public static void frame(RenderTarget rt, CameraRenderState camera, float sunAngle) {
+        if (!enabled() || rt == null) return;
+        boolean opened = false;
+        try {
+            Object cv = rt.getColorTextureView();
+            Object ct = rt.getColorTexture();
+            Object dv = rt.getDepthTextureView();
+            Object dt = rt.getDepthTexture();
+            if (!(cv instanceof VulkanGpuTextureView colorView) || !(ct instanceof VulkanGpuTexture colorTex)
+                    || !(dv instanceof VulkanGpuTextureView depthView) || !(dt instanceof VulkanGpuTexture depthTex)) {
+                return;
+            }
+            int mainW = rt.width, mainH = rt.height;
+            if (mainW <= 0 || mainH <= 0) return;
+            if (!CameraData.update(camera, sunAngle)) return;
+            int ew = Math.max(1, (int) (mainW * SCALE));
+            int eh = Math.max(1, (int) (mainH * SCALE));
+
+            // 世界渲染和深度捕获的命令还在引擎的命令缓冲里；先提交，后面的合成才会排在它们之后。
+            RenderSystem.getDevice().createCommandEncoder().submit();
+
+            int rc = NativeBridge.setFrameCamera(CameraData.params(), mainW, mainH);
+            if (rc != 0) throw new IllegalStateException("setFrameCamera rc=" + rc);
+            NativeBridge.bindExternalTexture(0, colorView.vkImageView(), colorTex.vkImage(), 0);
+            NativeBridge.bindExternalTexture(1, depthView.vkImageView(), depthTex.vkImage(), 1);
+            NativeBridge.bindBuffer(1, VoxelWorld.bufferId());
+            int b = NativeBridge.beginFrame(DUMMY_W, DUMMY_H, DUMMY_SCENE, null, 0, 0);
+            if (b != 0) throw new IllegalStateException("beginFrame rc=" + b);
+            opened = true;
+            int p = NativeBridge.framePass(PASS_WORLD_EFFECT, ew, eh, (float) (System.nanoTime() * 1e-9));
+            if (p != 0) throw new IllegalStateException("framePass rc=" + p);
+            int e = NativeBridge.endFrameCompose(colorView.vkImageView(), mainW, mainH, ew, eh);
+            opened = false;
+            if (e != 0) throw new IllegalStateException("endFrameCompose rc=" + e);
+            if (!loggedOn) {
+                loggedOn = true;
+                Actrt.LOGGER.info("[actrt] 世界效果合成已启用 效果={}x{} 主目标={}x{}", ew, eh, mainW, mainH);
+            }
+            failCount = 0;
+        } catch (Throwable t) {
+            if (opened) {
+                try { NativeBridge.abortFrame(); } catch (Throwable ignored) {}
+            }
+            failCount++;
+            long now = System.currentTimeMillis();
+            if (now - lastLogMs > 5000) {
+                lastLogMs = now;
+                Actrt.LOGGER.warn("[actrt] 世界效果失败({}): {}", failCount, t.toString());
+            }
+            if (failCount >= 10) {
+                disabled = true;
+                Actrt.LOGGER.warn("[actrt] 世界效果连续失败，已禁用（重启可恢复）");
+            }
+        } finally {
+            try {
+                NativeBridge.bindExternalTexture(0, 0, 0, 1);
+                NativeBridge.bindExternalTexture(1, 0, 0, 1);
+                NativeBridge.bindBuffer(1, 0);
+            } catch (Throwable ignored) {}
+        }
+    }
+}

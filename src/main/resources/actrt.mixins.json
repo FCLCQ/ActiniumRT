@@ -6,7 +6,8 @@
     "GameRendererMixin",
     "FrontendGpuDeviceAccessor",
     "VulkanBackendMixin",
-    "VulkanDeviceAccessor"
+    "VulkanDeviceAccessor",
+    "ProjectionMatrixBufferMixin"
   ],
   "injectors": {
     "defaultRequire": 1

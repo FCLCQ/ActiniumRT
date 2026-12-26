@@ -172,4 +172,16 @@ public final class NativeBridge {
                                     int sceneW, int sceneH, ByteBuffer scene, ByteBuffer out,
                                     ByteBuffer depth, int depthW, int depthH);
     public static native void shutdown();
+
+    /** 每帧相机参数：22 个 float（invViewProj 16 + 相机位置 3 + 太阳方向 3）；同时传主目标尺寸。 */
+    public static native int setFrameCamera(ByteBuffer params, int mainWidth, int mainHeight);
+
+    /**
+     * 结束一帧并把效果结果合成到游戏主颜色纹理（原生 graphics pass，覆盖模式）。
+     * mainColorView 为主颜色 VkImageView 地址；width/height 为效果缓冲尺寸。
+     */
+    public static native int endFrameCompose(long mainColorView, int mainWidth, int mainHeight, int width, int height);
+
+    /** 放弃当前已 beginFrame 但尚未结束的一帧（出错兜底）。 */
+    public static native int abortFrame();
 }

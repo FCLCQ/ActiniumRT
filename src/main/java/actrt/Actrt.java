@@ -20,7 +20,12 @@ public class Actrt implements ModInitializer, ClientModInitializer {
     private static final File DEVICE = new File(
             "/storage/emulated/0/FCL/.minecraft/actrt-device.txt");
     private static boolean deviceProbed;
+    public static volatile boolean deviceReady;
     private static int depthTicks;
+
+    public static boolean isDeviceReady() {
+        return deviceReady;
+    }
 
     @Override
     public void onInitialize() {
@@ -48,6 +53,7 @@ public class Actrt implements ModInitializer, ClientModInitializer {
                 LOGGER.info("[actrt] 借用设备: {}", attach);
                 if (attach.startsWith("ok")) {
                     int rc = NativeBridge.init();
+                    deviceReady = rc == 0;
                     String out2 = "借用设备 initRc=" + rc + " passes=" + NativeBridge.passCount()
                             + "\n" + NativeBridge.deviceInfo() + "\n\n" + Probe.run();
                     Files.write(new File("/storage/emulated/0/FCL/.minecraft/actrt-game.txt").toPath(),
@@ -66,6 +72,7 @@ public class Actrt implements ModInitializer, ClientModInitializer {
         // 进入世界后周期性地重跑深度探针（每 120 tick 一次），覆盖 actrt-depth.txt
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             if (!deviceProbed) return;
+            VoxelWorld.tick();
             if (++depthTicks < 120) return;
             depthTicks = 0;
             try {

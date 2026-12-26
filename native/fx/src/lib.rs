@@ -39,6 +39,24 @@ static EXTERNAL_VIEWS: std::sync::Mutex<[u64; 4]> = std::sync::Mutex::new([0; 4]
 static EXTERNAL_IMAGES: std::sync::Mutex<[u64; 4]> = std::sync::Mutex::new([0; 4]);
 static EXTERNAL_ASPECT: std::sync::Mutex<[u32; 4]> = std::sync::Mutex::new([1; 4]);
 
+/// 每帧相机参数：invViewProj（列主序 16 float）、相机世界坐标、指向太阳的方向、主目标尺寸。
+#[derive(Clone, Copy)]
+struct FrameCamera {
+    inv_view_proj: [f32; 16],
+    cam_pos: [f32; 3],
+    sun_dir: [f32; 3],
+    main_w: u32,
+    main_h: u32,
+}
+const CAMERA_IDENTITY: FrameCamera = FrameCamera {
+    inv_view_proj: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+    cam_pos: [0.0, 0.0, 0.0],
+    sun_dir: [0.0, 1.0, 0.0],
+    main_w: 0,
+    main_h: 0,
+};
+static FRAME_CAMERA: std::sync::Mutex<FrameCamera> = std::sync::Mutex::new(CAMERA_IDENTITY);
+
 /// 加速结构构建诊断：尺寸、实例数、顶点/索引设备地址、AS 地址。
 static ACCEL_DEBUG: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
@@ -181,6 +199,17 @@ struct Gpu {
     /// 上一次 render 的 dispatch / 提交后检查耗时（微秒）。
     last_dispatch_us: u32,
     last_readback_us: u32,
+    /// beginFrame 传入的 CPU 深度快照尺寸（给旧着色器的 PC 用）。
+    depth_w: u32,
+    depth_h: u32,
+    /// 合成到主颜色用的 graphics 管线 / render pass / framebuffer 缓存。
+    compose_layout: vk::PipelineLayout,
+    compose_pipeline: vk::Pipeline,
+    compose_rp: vk::RenderPass,
+    compose_fb: vk::Framebuffer,
+    compose_fb_view: u64,
+    compose_fb_w: u32,
+    compose_fb_h: u32,
 }
 
 unsafe fn system_entry() -> Result<ash::Entry, String> {
@@ -218,16 +247,16 @@ impl Gpu {
         let binding = [
             vk::DescriptorSetLayoutBinding::default().binding(0)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(SLOTS)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                .stage_flags(vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::FRAGMENT),
             vk::DescriptorSetLayoutBinding::default().binding(1)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).descriptor_count(SLOTS)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                .stage_flags(vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::FRAGMENT),
             vk::DescriptorSetLayoutBinding::default().binding(2)
                 .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR).descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE),
             vk::DescriptorSetLayoutBinding::default().binding(3)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                .stage_flags(vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::FRAGMENT),
         ];
         let layout = device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding), None)
             .map_err(|e| format!("dsl: {:?}", e))?;
@@ -250,11 +279,12 @@ impl Gpu {
         // 编译和磁盘缓存共用同一个 cache 实例：每个 pass 新建 cache 会让保存的
         // 文件失去意义（它从未记录过已编译的 PSO）。
         let cache = Self::load_cache(&device);
-        let blobs: [&[u8]; 4] = [
+        let blobs: [&[u8]; 5] = [
             include_bytes!("../shaders/effect.spv"),
             include_bytes!("../shaders/pass_vignette.spv"),
             include_bytes!("../shaders/debug_probe.spv"),
             include_bytes!("../shaders/shadow_probe.spv"),
+            include_bytes!("../shaders/world_effect.spv"),
         ];
         for i in 0..blobs.len() {
             let mut spv = std::io::Cursor::new(blobs[i]);
@@ -269,6 +299,84 @@ impl Gpu {
             shaders.push(shader);
             pipelines.push(p);
         }
+
+        // ---- 合成管线：全屏三角形读取效果缓冲，以覆盖方式写回游戏主颜色（RGBA8/GENERAL） ----
+        let load_compose_shader = |bytes: &[u8]| -> Result<vk::ShaderModule, String> {
+            let mut spv = std::io::Cursor::new(bytes);
+            let code = ash::util::read_spv(&mut spv).map_err(|e| format!("compose spv: {:?}", e))?;
+            device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
+                .map_err(|e| format!("compose shader: {:?}", e))
+        };
+        let compose_vs = load_compose_shader(include_bytes!("../shaders/compose.vert.spv"))?;
+        let compose_fs = load_compose_shader(include_bytes!("../shaders/compose.frag.spv"))?;
+        shaders.push(compose_vs);
+        shaders.push(compose_fs);
+        let compose_push = vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT).offset(0).size(16);
+        let compose_layout = device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(&[layout]).push_constant_ranges(&[compose_push]), None)
+            .map_err(|e| format!("compose pl: {:?}", e))?;
+        let color_attachment = vk::AttachmentDescription::default()
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::GENERAL)
+            .final_layout(vk::ImageLayout::GENERAL);
+        let color_ref = [vk::AttachmentReference::default().attachment(0).layout(vk::ImageLayout::GENERAL)];
+        let compose_subpass = [vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&color_ref)];
+        let compose_dep = [vk::SubpassDependency::default()
+            .src_subpass(vk::SUBPASS_EXTERNAL).dst_subpass(0)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE)];
+        let compose_rp = device.create_render_pass(&vk::RenderPassCreateInfo::default()
+            .attachments(&[color_attachment]).subpasses(&compose_subpass).dependencies(&compose_dep), None)
+            .map_err(|e| format!("compose rp: {:?}", e))?;
+        let stage_vs = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX).module(compose_vs)
+            .name(CStr::from_bytes_with_nul(b"main\0").unwrap());
+        let stage_fs = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT).module(compose_fs)
+            .name(CStr::from_bytes_with_nul(b"main\0").unwrap());
+        let compose_stages = [stage_vs, stage_fs];
+        let compose_vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let compose_input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let compose_viewport_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1).scissor_count(1);
+        let compose_raster = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+            .line_width(1.0);
+        let compose_multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let compose_blend_attach = [vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(false).color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let compose_blend = vk::PipelineColorBlendStateCreateInfo::default()
+            .attachments(&compose_blend_attach);
+        let compose_dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let compose_dynamic = vk::PipelineDynamicStateCreateInfo::default()
+            .dynamic_states(&compose_dynamic_states);
+        let compose_ci = [vk::GraphicsPipelineCreateInfo::default()
+            .stages(&compose_stages)
+            .vertex_input_state(&compose_vertex_input)
+            .input_assembly_state(&compose_input_assembly)
+            .viewport_state(&compose_viewport_state)
+            .rasterization_state(&compose_raster)
+            .multisample_state(&compose_multisample)
+            .color_blend_state(&compose_blend)
+            .dynamic_state(&compose_dynamic)
+            .layout(compose_layout)
+            .render_pass(compose_rp)
+            .subpass(0)];
+        let compose_pipeline = device.create_graphics_pipelines(cache, &compose_ci, None)
+            .map_err(|(_, e)| format!("compose pipeline: {:?}", e))?[0];
 
         info.push_str(&format!(" as={} rayQuery={}", has_as, has_rq));
         let as_loader = if has_as {
@@ -300,6 +408,9 @@ impl Gpu {
                  frame_open: false, frame_passes: 0, depth_valid: false, query_pool: vk::QueryPool::null(),
                  pass_us: Vec::new(), pending_passes: [0; 2],
                  out_format: 0, device_info: info, last_dispatch_us: 0, last_readback_us: 0,
+                 depth_w: 0, depth_h: 0,
+                 compose_layout, compose_pipeline, compose_rp,
+                 compose_fb: vk::Framebuffer::null(), compose_fb_view: 0, compose_fb_w: 0, compose_fb_h: 0,
                  cache, own };
         // binding 3 必须始终有效：Java 侧没有 depth 时用一个 1 个 float 的零缓冲代替。
         let (db, dm) = gpu.buffer(4, vk::BufferUsageFlags::STORAGE_BUFFER,
@@ -634,6 +745,28 @@ impl Gpu {
             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
             .image_info(&imgs));
 
+        // binding 3：场景深度 / 世界体素缓冲。优先用 bindBuffer 槽位 1 指定的资源；
+        // 否则用 beginFrame 上传的深度；都没有时用 1 个 float 的零缓冲。
+        // （之前这里从未写入，声明了 binding 3 的着色器会读到未定义/空描述符。）
+        let (b3, range3) = match self.bound_buffers[1] {
+            id if id != 0 => match self.resources.get(&id) {
+                Some((b, _, size)) => (*b, *size),
+                None => (self.dummy_depth, 4),
+            },
+            _ => {
+                if self.depth_buf != vk::Buffer::null() && self.depth_cap > 0 {
+                    (self.depth_buf, (self.depth_cap * 4) as u64)
+                } else {
+                    (self.dummy_depth, 4)
+                }
+            }
+        };
+        let b3_info = [vk::DescriptorBufferInfo::default().buffer(b3).range(range3)];
+        writes.push(vk::WriteDescriptorSet::default()
+            .dst_set(self.desc_set).dst_binding(3)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&b3_info));
+
         // binding 2：加速结构。之前这里漏写了——描述符未写入时着色器拿到的是空结构，
         // ray_query 因此永远不命中，且不会报错。
         let mut as_info = vk::WriteDescriptorSetAccelerationStructureKHR::default();
@@ -701,6 +834,8 @@ impl Gpu {
         self.frame_open = true;
         self.frame_passes = 0;
         self.depth_valid = depth_valid;
+        self.depth_w = dw;
+        self.depth_h = dh;
         Ok(())
     }
 
@@ -783,10 +918,23 @@ impl Gpu {
             Some(p) if *p != vk::Pipeline::null() => *p,
             _ => return Err(format!("通道 {} 不存在（已注册 {} 个）", pass, self.pipelines.len())),
         };
-        let mut pc = [0u32; 8];
-        pc[0] = w as u32; pc[1] = h as u32; pc[4] = time.to_bits();
+        // 128 字节推送常量（std430 布局，与 world_effect.comp 的 PC 一致）：
+        //   0..16 size.xy=输出分辨率, size.zw=主目标分辨率
+        //   16 time, 20 depthValid, 24 depthW, 28 depthH
+        //   32..48 sunDir(vec4)  48..112 invViewProj(mat4)  112..128 camPos(vec4)
+        let cam = FRAME_CAMERA.lock().map(|c| *c).unwrap_or(CAMERA_IDENTITY);
+        let mut pc = [0u32; 32];
+        pc[0] = w as u32; pc[1] = h as u32;
+        pc[2] = cam.main_w; pc[3] = cam.main_h;
+        pc[4] = time.to_bits();
         pc[5] = if self.depth_valid { 1 } else { 0 };
-        let pcbytes: &[u8] = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 32);
+        pc[6] = self.depth_w; pc[7] = self.depth_h;
+        for i in 0..3 { pc[8 + i] = cam.sun_dir[i].to_bits(); }
+        pc[11] = 0.0f32.to_bits();
+        for i in 0..16 { pc[12 + i] = cam.inv_view_proj[i].to_bits(); }
+        for i in 0..3 { pc[28 + i] = cam.cam_pos[i].to_bits(); }
+        pc[31] = 1.0f32.to_bits();
+        let pcbytes: &[u8] = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 128);
         let gx = (w as u32 + 7) / 8;
         let gy = (h as u32 + 7) / 8;
         if gx == 0 || gy == 0 { note_check("dispatch: 工作组为 0"); }
@@ -831,6 +979,90 @@ impl Gpu {
         Ok(())
     }
 
+
+    /// 结束一帧：把 out_buf 里的效果结果用 graphics pass 覆盖到游戏主颜色，提交并等待完成。
+    /// 调用前主颜色/深度已由 Java 侧（引擎 submit）提交到 GPU，且本命令缓冲在其后执行。
+    unsafe fn frame_end_compose(&mut self, main_view: u64, main_w: u32, main_h: u32,
+                                w: usize, h: usize) -> Result<(), String> {
+        if !self.frame_open { return Err("frame not open".into()); }
+        if main_view == 0 || main_w == 0 || main_h == 0 || w == 0 || h == 0 { return Err("bad compose args".into()); }
+        let n = w * h;
+        self.ensure_out(n)?;
+        let cb = self.cb_active;
+        use ash::vk::Handle;
+        // compute 写 out_buf + 之前引擎写主颜色 → fragment 读 out_buf / LOAD 主颜色
+        let bar = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::MEMORY_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::COLOR_ATTACHMENT_READ
+                | vk::AccessFlags::COLOR_ATTACHMENT_WRITE);
+        self.device.cmd_pipeline_barrier(cb,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::DependencyFlags::empty(), &[bar], &[], &[]);
+
+        let mut fb = self.compose_fb;
+        if fb == vk::Framebuffer::null() || self.compose_fb_view != main_view
+            || self.compose_fb_w != main_w || self.compose_fb_h != main_h {
+            if fb != vk::Framebuffer::null() { self.device.destroy_framebuffer(fb, None); self.destroyed += 1; }
+            let view = vk::ImageView::from_raw(main_view);
+            fb = self.device.create_framebuffer(&vk::FramebufferCreateInfo::default()
+                .render_pass(self.compose_rp).attachments(&[view])
+                .width(main_w).height(main_h).layers(1), None)
+                .map_err(|e| format!("compose fb: {:?}", e))?;
+            self.compose_fb = fb; self.compose_fb_view = main_view;
+            self.compose_fb_w = main_w; self.compose_fb_h = main_h;
+            self.created += 1;
+        }
+
+        let rp_begin = vk::RenderPassBeginInfo::default()
+            .render_pass(self.compose_rp).framebuffer(fb)
+            .render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D { width: main_w, height: main_h } });
+        self.device.cmd_begin_render_pass(cb, &rp_begin, vk::SubpassContents::INLINE);
+        let viewport = [vk::Viewport { x: 0.0, y: 0.0, width: main_w as f32, height: main_h as f32,
+            min_depth: 0.0, max_depth: 1.0 }];
+        let scissor = [vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D { width: main_w, height: main_h } }];
+        self.device.cmd_set_viewport(cb, 0, &viewport);
+        self.device.cmd_set_scissor(cb, 0, &scissor);
+        self.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.compose_pipeline);
+        self.device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS,
+            self.compose_layout, 0, &[self.desc_set], &[]);
+        let pc: [u32; 4] = [w as u32, h as u32, main_w, main_h];
+        let pcbytes: &[u8] = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 16);
+        self.device.cmd_push_constants(cb, self.compose_layout, vk::ShaderStageFlags::FRAGMENT, 0, pcbytes);
+        self.device.cmd_draw(cb, 3, 1, 0, 0);
+        self.device.cmd_end_render_pass(cb);
+        // 让合成后的主颜色对后续（引擎后面的 HUD/GUI/交换链拷贝）命令可见
+        let after = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+        self.device.cmd_pipeline_barrier(cb,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::DependencyFlags::empty(), &[after], &[], &[]);
+
+        let slot = self.frame_slot;
+        self.end_frame_cb(cb, slot)?;
+        self.frame_open = false;
+        self.frame_passes = 0;
+        self.flip = 1 - self.flip;
+        // 最小可用实现：同步等待本帧效果完成（之后可改成延迟一帧/异步）。
+        self.device.wait_for_fences(&[self.fence[slot]], true, 5_000_000_000)
+            .map_err(|e| format!("compose wait: {:?}", e))?;
+        self.device.reset_fences(&[self.fence[slot]]).ok();
+        Ok(())
+    }
+
+    /// 放弃一个已 beginFrame 但尚未 end 的帧（出错兜底；不提交）。
+    unsafe fn abort_frame(&mut self) {
+        if !self.frame_open { return; }
+        self.frame_open = false;
+        self.frame_passes = 0;
+        if self.cb_active != vk::CommandBuffer::null() {
+            let _ = self.device.end_command_buffer(self.cb_active);
+        }
+    }
 
     /// 一次性提交并等待：仅用于上传等罕见操作，不在每帧路径上。
     unsafe fn submit_now<F: FnOnce(vk::CommandBuffer)>(&self, f: F) -> Result<(), String> {
@@ -1018,6 +1250,9 @@ impl Drop for Gpu {
                 if b != vk::Buffer::null() { dev.destroy_buffer(b, None); self.destroyed += 1; }
                 if m != vk::DeviceMemory::null() { dev.free_memory(m, None); self.destroyed += 1; }
             }
+            if self.compose_fb != vk::Framebuffer::null() { dev.destroy_framebuffer(self.compose_fb, None); self.destroyed += 1; }
+            if self.compose_rp != vk::RenderPass::null() { dev.destroy_render_pass(self.compose_rp, None); self.destroyed += 1; }
+            if self.compose_pipeline != vk::Pipeline::null() { dev.destroy_pipeline(self.compose_pipeline, None); self.destroyed += 1; }
             for p in self.pipelines.drain(..) { dev.destroy_pipeline(p, None); self.destroyed += 1; }
             for sh in self.shaders.drain(..) { dev.destroy_shader_module(sh, None); self.destroyed += 1; }
             for f in self.fence { if f != vk::Fence::null() { dev.destroy_fence(f, None); self.destroyed += 1; } }
@@ -1042,6 +1277,7 @@ impl Drop for Gpu {
             if self.desc_pool != vk::DescriptorPool::null() { dev.destroy_descriptor_pool(self.desc_pool, None); }
             if self.layout != vk::DescriptorSetLayout::null() { dev.destroy_descriptor_set_layout(self.layout, None); }
             if self.pipe_layout != vk::PipelineLayout::null() { dev.destroy_pipeline_layout(self.pipe_layout, None); }
+            if self.compose_layout != vk::PipelineLayout::null() { dev.destroy_pipeline_layout(self.compose_layout, None); }
             if self.cache != vk::PipelineCache::null() { dev.destroy_pipeline_cache(self.cache, None); }
             dev.destroy_command_pool(self.pool, None);
             if self.own {
@@ -1138,6 +1374,56 @@ pub extern "system" fn Java_actrt_NativeBridge_endFrame(
             Ok(()) => 0,
             Err(e) => { log(&format!("endFrame failed: {}", e)); 4 }
         },
+        None => 5,
+    }
+}
+
+/// 设置每帧相机参数：params 是 22 个 float（invViewProj 16 + 相机位置 3 + 太阳方向 3），
+/// 主目标尺寸单独传。返回 0 成功。
+#[no_mangle]
+pub extern "system" fn Java_actrt_NativeBridge_setFrameCamera(
+    env: *mut c_void, _this: *mut c_void, params_obj: *mut c_void, main_w: i32, main_h: i32,
+) -> i32 {
+    if params_obj.is_null() { return 2; }
+    let ptr = unsafe { direct_addr(env, params_obj) };
+    if ptr.is_null() { return 3; }
+    let floats = unsafe { std::slice::from_raw_parts(ptr as *const f32, 22) };
+    let mut cam = FRAME_CAMERA.lock().unwrap();
+    cam.inv_view_proj.copy_from_slice(&floats[0..16]);
+    cam.cam_pos.copy_from_slice(&floats[16..19]);
+    cam.sun_dir.copy_from_slice(&floats[19..22]);
+    cam.main_w = main_w.max(0) as u32;
+    cam.main_h = main_h.max(0) as u32;
+    0
+}
+
+/// 结束一帧并把效果结果合成到游戏主颜色纹理（覆盖模式，同步等待）。
+/// main_view 是主颜色 VkImageView 地址；width/height 是效果缓冲尺寸。
+#[no_mangle]
+pub extern "system" fn Java_actrt_NativeBridge_endFrameCompose(
+    _env: *mut c_void, _this: *mut c_void, main_view: i64,
+    main_w: i32, main_h: i32, width: i32, height: i32,
+) -> i32 {
+    if main_view == 0 || main_w <= 0 || main_h <= 0 || width <= 0 || height <= 0 { return 2; }
+    let mut g = GPU.lock().unwrap();
+    match g.0.as_mut() {
+        Some(gpu) => match unsafe {
+            gpu.frame_end_compose(main_view as u64, main_w as u32, main_h as u32,
+                width as usize, height as usize)
+        } {
+            Ok(()) => 0,
+            Err(e) => { log(&format!("compose failed: {}", e)); 3 }
+        },
+        None => 5,
+    }
+}
+
+/// 放弃当前已 beginFrame 但尚未结束的一帧（出错兜底）。
+#[no_mangle]
+pub extern "system" fn Java_actrt_NativeBridge_abortFrame(_env: *mut c_void, _this: *mut c_void) -> i32 {
+    let mut g = GPU.lock().unwrap();
+    match g.0.as_mut() {
+        Some(gpu) => { unsafe { gpu.abort_frame(); } 0 }
         None => 5,
     }
 }

@@ -1,0 +1,120 @@
+#version 460 core
+// 26.4 试验效果：相机矩阵重建世界坐标 + 深度法线 + 体素 DDA 太阳阴影 + 合成输入。
+// 这是一条把四项基础设施串起来的样板：
+//   - 绑定 1 槽 0 = 主颜色，槽 1 = 主深度（外部图像，GENERAL 布局）
+//   - 绑定 3 = 世界体素占用网格（Java 侧以相机为中心生成）
+//   - 推送常量：invViewProj / 相机位置 / 太阳方向 / 主目标分辨率
+// 输出写入 binding 0 的 rgba32f 缓冲，再由 compose.frag 合成回主颜色。
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) buffer OutBuf { vec4 outColor[]; } o;
+layout(binding = 1) uniform sampler2D texs[4];
+layout(binding = 3) readonly buffer WorldBuf { uint world[]; } wb;
+
+layout(push_constant) uniform PC {
+    ivec4 size;       // xy = 效果分辨率；zw = 主目标分辨率
+    float time;
+    int depthValid;
+    int depthW;
+    int depthH;
+    vec4 sunDir;      // xyz = 指向太阳的世界方向
+    mat4 invViewProj; // 世界坐标 = invViewProj * (ndc, 1)
+    vec4 camPos;      // xyz = 相机世界坐标
+} pc;
+
+const float SKY_DEPTH = 1e-7;   // 反向 Z：天空清成 0，远平面约 5e-5（far=1000, near=0.05）
+const float RAY_MAX = 48.0;
+const int   DDA_STEPS = 96;
+
+vec3 worldAt(ivec2 q, ivec2 mainSize) {
+    q = clamp(q, ivec2(0), mainSize - ivec2(1));
+    float d = texelFetch(texs[1], q, 0).r;
+    vec2 uv = (vec2(q) + 0.5) / vec2(mainSize);
+    vec3 ndc = vec3(uv * 2.0 - 1.0, d);
+    vec4 wp = pc.invViewProj * vec4(ndc, 1.0);
+    return wp.xyz / wp.w;
+}
+
+vec3 worldFromDepth(ivec2 q, float d, ivec2 mainSize) {
+    vec2 uv = (vec2(q) + 0.5) / vec2(mainSize);
+    vec3 ndc = vec3(uv * 2.0 - 1.0, d);
+    vec4 wp = pc.invViewProj * vec4(ndc, 1.0);
+    return wp.xyz / wp.w;
+}
+
+bool traceShadow(vec3 startWorld, vec3 dir, float maxDist) {
+    ivec3 dims = ivec3(int(wb.world[3]), int(wb.world[4]), int(wb.world[5]));
+    if (dims.x <= 0 || dims.y <= 0 || dims.z <= 0) return false;
+    vec3 origin = vec3(int(wb.world[0]), int(wb.world[1]), int(wb.world[2]));
+    vec3 p = startWorld - origin;
+    if (p.x < 0.0 || p.y < 0.0 || p.z < 0.0 || p.x >= float(dims.x) || p.y >= float(dims.y) || p.z >= float(dims.z)) return false;
+    ivec3 cell = ivec3(floor(p));
+    cell = clamp(cell, ivec3(0), dims - ivec3(1));
+    ivec3 st = ivec3(dir.x > 0.0 ? 1 : (dir.x < 0.0 ? -1 : 0),
+                     dir.y > 0.0 ? 1 : (dir.y < 0.0 ? -1 : 0),
+                     dir.z > 0.0 ? 1 : (dir.z < 0.0 ? -1 : 0));
+    vec3 inv = vec3(dir.x != 0.0 ? 1.0 / abs(dir.x) : 1e30,
+                    dir.y != 0.0 ? 1.0 / abs(dir.y) : 1e30,
+                    dir.z != 0.0 ? 1.0 / abs(dir.z) : 1e30);
+    vec3 tMax;
+    tMax.x = dir.x > 0.0 ? (float(cell.x + 1) - p.x) * inv.x : (dir.x < 0.0 ? (p.x - float(cell.x)) * inv.x : 1e30);
+    tMax.y = dir.y > 0.0 ? (float(cell.y + 1) - p.y) * inv.y : (dir.y < 0.0 ? (p.y - float(cell.y)) * inv.y : 1e30);
+    tMax.z = dir.z > 0.0 ? (float(cell.z + 1) - p.z) * inv.z : (dir.z < 0.0 ? (p.z - float(cell.z)) * inv.z : 1e30);
+    for (int i = 0; i < DDA_STEPS; i++) {
+        float t;
+        if (tMax.x <= tMax.y && tMax.x <= tMax.z) {
+            t = tMax.x; cell.x += st.x; tMax.x += inv.x;
+        } else if (tMax.y <= tMax.z) {
+            t = tMax.y; cell.y += st.y; tMax.y += inv.y;
+        } else {
+            t = tMax.z; cell.z += st.z; tMax.z += inv.z;
+        }
+        if (t > maxDist) return false;
+        if (cell.x < 0 || cell.y < 0 || cell.z < 0 || cell.x >= dims.x || cell.y >= dims.y || cell.z >= dims.z) return false;
+        uint v = wb.world[6 + (cell.z * dims.y + cell.y) * dims.x + cell.x];
+        if (v != 0u) return true;
+    }
+    return false;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.size.x || p.y >= pc.size.y) return;
+    ivec2 mainSize = pc.size.zw;
+    if (mainSize.x <= 0 || mainSize.y <= 0) mainSize = pc.size.xy;
+    ivec2 mp = ivec2((vec2(p) + 0.5) * vec2(mainSize) / vec2(pc.size.xy));
+    mp = clamp(mp, ivec2(0), mainSize - ivec2(1));
+
+    vec3 scene = texelFetch(texs[0], mp, 0).rgb;
+    float d = texelFetch(texs[1], mp, 0).r;
+    if (d <= SKY_DEPTH) {
+        o.outColor[p.y * pc.size.x + p.x] = vec4(scene, 1.0);
+        return;
+    }
+
+    vec3 pC = worldFromDepth(mp, d, mainSize);
+    vec3 posR = worldAt(mp + ivec2(1, 0), mainSize);
+    vec3 posL = worldAt(mp - ivec2(1, 0), mainSize);
+    vec3 posD = worldAt(mp + ivec2(0, 1), mainSize);
+    vec3 posU = worldAt(mp - ivec2(0, 1), mainSize);
+    vec3 dx = (distance(posR, pC) < distance(pC, posL)) ? (posR - pC) : (pC - posL);
+    vec3 dy = (distance(posD, pC) < distance(pC, posU)) ? (posD - pC) : (pC - posU);
+    vec3 n = cross(dx, dy);
+    float nl = length(n);
+    vec3 toCam = pc.camPos.xyz - pC;
+    n = nl > 1e-12 ? n / nl : normalize(toCam);
+    if (dot(n, toCam) < 0.0) n = -n;
+
+    vec3 sun = normalize(pc.sunDir.xyz);
+    vec3 outc = scene;
+    if (sun.y > 0.02) {
+        float ndl = max(dot(n, sun), 0.0);
+        float shadow = 1.0;
+        if (ndl > 0.001) {
+            if (traceShadow(pC + n * 0.03, sun, RAY_MAX)) shadow = 0.12;
+        }
+        float light = 0.45 + 0.55 * ndl * shadow;
+        outc = scene * light;
+    }
+    o.outColor[p.y * pc.size.x + p.x] = vec4(outc, 1.0);
+}
