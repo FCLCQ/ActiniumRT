@@ -56,8 +56,13 @@ public final class ProbeDevice {
             if (rt == null) return "没有主渲染目标";
             StringBuilder sb = new StringBuilder();
             sb.append(sampleOne("颜色", rt.getColorTextureView(), rt.getColorTexture(), rt))
-              .append("\n")
-              .append(sampleOne("深度", rt.getDepthTextureView(), rt.getDepthTexture(), rt));
+              .append("\n");
+            var capturedView = DepthCapture.view();
+            if (capturedView == null) {
+                sb.append("深度: 尚未捕获（进入世界后至少渲染一帧）");
+            } else {
+                sb.append(sampleOne("深度", capturedView, DepthCapture.texture(), rt));
+            }
             return sb.toString();
         } catch (Throwable t) {
             return "探针异常: " + t;
