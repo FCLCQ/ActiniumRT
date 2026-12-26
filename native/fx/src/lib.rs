@@ -619,9 +619,11 @@ impl Gpu {
                     _ => (self.scene_view, self.scene_sampler),
                 }
             };
-            let ext_aspect_code = EXTERNAL_ASPECT.lock().map(|v| v[slot as usize]).unwrap_or(1);
-            let layout = if ext_views[slot as usize] != 0 && ext_aspect_code != 0 {
-                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+            // 游戏引擎（renderpearl）把所有纹理统一留在 GENERAL 布局：
+            // RenderPassCache 的附件 finalLayout = GENERAL，采样描述符的 imageLayout 也是 GENERAL。
+            // 外部图像必须按 GENERAL 声明，不能自行改成 SHADER_READ_ONLY / DEPTH_STENCIL_READ_ONLY。
+            let layout = if ext_views[slot as usize] != 0 {
+                vk::ImageLayout::GENERAL
             } else { vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL };
             imgs.push(vk::DescriptorImageInfo::default()
                 .image_layout(layout)
@@ -752,47 +754,18 @@ impl Gpu {
         const QUERY_POOL_COUNT: u32 = 64;
         if q + 1 >= QUERY_POOL_COUNT { return Err("too many passes in one frame".into()); }
         let cb = self.cb_active;
-        // 外部图像（例如游戏主渲染目标的深度）在采样前必须转到可采样布局：
-        // 游戏把它留在 DEPTH_STENCIL_ATTACHMENT，直接 sampler2D 读到的是未定义值（实测恒 0）。
+        // 外部图像（游戏主渲染目标的颜色/深度）在引擎里始终是 GENERAL 布局。
+        // 不再做布局转换，只加一个内存可见性屏障：上一阶段/上一帧写过的附件，对本次计算采样可见。
+        // 之前的做法按 ATTACHMENT/READ_ONLY 假设转换布局，与引擎实际布局不符（实测深度恒 0）。
         let ext_images = EXTERNAL_IMAGES.lock().map(|v| *v).unwrap_or([0; 4]);
-        let ext_aspect = EXTERNAL_ASPECT.lock().map(|v| *v).unwrap_or([1; 4]);
-        {
-            use ash::vk::Handle;
-            for si in 0..SLOTS as usize {
-                if ext_images[si] == 0 { continue; }
-                // aspect 标志：0 = 颜色（COLOR aspect），1 = 仅深度，3 = 深度+模板
-                let code = ext_aspect[si];
-                if code == 4 { continue; }   // 4 = 跳过布局转换（诊断用）
-                let (aspect, old_layout, new_layout, src_mask) = if code == 0 {
-                    (vk::ImageAspectFlags::COLOR,
-                     vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                     vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-                } else {
-                    let mut a = vk::ImageAspectFlags::DEPTH;
-                    if code & 2 != 0 { a |= vk::ImageAspectFlags::STENCIL; }
-                    // D32_FLOAT 纯深度：渲染后停在 DEPTH_ATTACHMENT_OPTIMAL（Vulkan 1.2 枚举），
-                    // 之前写 DEPTH_STENCIL_ATTACHMENT_OPTIMAL 与实际不符 → 转换未定义、数据被丢。
-                    (a, vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-                     vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-                     vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
-                };
-                let bar = vk::ImageMemoryBarrier::default()
-                    .old_layout(old_layout)
-                    .new_layout(new_layout)
-                    .src_access_mask(src_mask)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .image(vk::Image::from_raw(ext_images[si]))
-                    .subresource_range(vk::ImageSubresourceRange::default()
-                        .aspect_mask(aspect).base_mip_level(0).level_count(1)
-                        .base_array_layer(0).layer_count(1));
-                self.device.cmd_pipeline_barrier(cb,
-                    vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::DependencyFlags::empty(), &[], &[], &[bar]);
-            }
+        if ext_images.iter().any(|&i| i != 0) {
+            let mem_bar = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ);
+            self.device.cmd_pipeline_barrier(cb,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(), &[mem_bar], &[], &[]);
         }
         self.device.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, self.query_pool, q);
         if let Err(e) = self.record_dispatch(pass, w, h, time) {

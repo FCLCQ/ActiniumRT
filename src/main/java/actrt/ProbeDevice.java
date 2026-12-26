@@ -35,7 +35,9 @@ public final class ProbeDevice {
                 PointerBuffer pds = stack.mallocPointer(n.get(0));
                 VK10.vkEnumeratePhysicalDevices(vki, n, pds);
                 long physAddr = pds.get(0);
-                var queue = vd.computeQueue();
+                // 必须用游戏的图形队列：引擎所有渲染都提交在 graphicsQueue，
+                // 纹理按 EXCLUSIVE 共享创建；换到 computeQueue（另一个队列族）会违反队列族所有权。
+                var queue = vd.graphicsQueue();
                 qaddr = queue.vkQueue().address();
                 qfam[0] = queue.queueFamilyIndex();
                 int rc = NativeBridge.setExternalDevice(vki.address(), physAddr, vk.address(), qaddr, qfam[0]);
@@ -71,7 +73,7 @@ public final class ProbeDevice {
             }
             long view = v.vkImageView();
             long image = 0;
-            int aspect = tag.startsWith("颜色") ? 0 : 4;
+            int aspect = tag.startsWith("颜色") ? 0 : 1;
             String fmt = "";
             if (texObj instanceof com.mojang.renderpearl.backend.vulkan.VulkanGpuTexture vt) {
                 image = vt.vkImage();
