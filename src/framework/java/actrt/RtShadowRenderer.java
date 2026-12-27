@@ -10,6 +10,8 @@ import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
 import net.minecraftforge.fml.common.gameevent.TickEvent;
 import org.lwjgl.BufferUtils;
 
+import java.io.File;
+import java.io.FileOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
@@ -26,6 +28,7 @@ public final class RtShadowRenderer {
     private static int sceneW, sceneH, outW, outH;
     private static long startNs = System.nanoTime();
     private static boolean loggedEnabled;
+    private static boolean dumped;
     private static long lastWarn;
 
     @SubscribeEvent
@@ -112,6 +115,35 @@ public final class RtShadowRenderer {
         boolean any = false;
         for (int i = 0; i < rgba.length; i++) { if (rgba[i] != 0) { any = true; break; } }
         if (!any) { warn("阴影像素缓冲为空（延迟读回尚未就绪/深度无效）"); return; }
+        if (!dumped) {
+            dumped = true;
+            try {
+                int dark = 0, minRow = 99999, maxRow = -1, minCol = 99999, maxCol = -1;
+                for (int y = 0; y < h; y++) {
+                    for (int x = 0; x < w; x++) {
+                        if ((rgba[(y * w + x) * 4] & 0xFF) < 200) {
+                            dark++;
+                            if (y < minRow) minRow = y; if (y > maxRow) maxRow = y;
+                            if (x < minCol) minCol = x; if (x > maxCol) maxCol = x;
+                        }
+                    }
+                }
+                FrameworkMod.LOG.info("[actrt] 阴影遮罩统计 {}x{} 暗像素={} 行=[{},{}] 列=[{},{}] (原点在下)",
+                        w, h, dark, minRow, maxRow, minCol, maxCol);
+                File dir = new File(System.getProperty("user.dir", "."));
+                File f1 = new File("/storage/emulated/0/FCL/.minecraft/actrt-shadow-mask.rgba");
+                FileOutputStream o1 = new FileOutputStream(f1); o1.write(rgba); o1.close();
+                File f2 = new File("/storage/emulated/0/FCL/.minecraft/actrt-shadow-depth.f32");
+                ByteBuffer dd = depth.duplicate();
+                dd.clear();
+                byte[] db = new byte[w * h * 4];
+                dd.get(db);
+                FileOutputStream o2 = new FileOutputStream(f2); o2.write(db); o2.close();
+                FrameworkMod.LOG.info("[actrt] 已写出调试图: {} / {}", f1, f2);
+            } catch (Throwable ex) {
+                FrameworkMod.LOG.warn("[actrt] 写出阴影调试图失败: " + ex);
+            }
+        }
         ShadowComposite.upload(w, h, rgba);
         ShadowComposite.draw();
         if (!loggedEnabled) {

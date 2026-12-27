@@ -28,6 +28,15 @@ public final class ShadowComposite {
         GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
         GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, 33071);
         GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, 33071);
+        // 调用方可能改过像素解包状态（Angelica/Iris 上传纹理时会用），显式恢复默认再上传。
+        int prevRowLen = GL11.glGetInteger(GL11.GL_UNPACK_ROW_LENGTH);
+        int prevAlign = GL11.glGetInteger(GL11.GL_UNPACK_ALIGNMENT);
+        int prevSkipRows = GL11.glGetInteger(GL11.GL_UNPACK_SKIP_ROWS);
+        int prevSkipPixels = GL11.glGetInteger(GL11.GL_UNPACK_SKIP_PIXELS);
+        GL11.glPixelStorei(GL11.GL_UNPACK_ROW_LENGTH, 0);
+        GL11.glPixelStorei(GL11.GL_UNPACK_ALIGNMENT, 4);
+        GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_ROWS, 0);
+        GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_PIXELS, 0);
         java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(rgba);
         if (w != texW || h != texH) {
             GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA8, w, h, 0,
@@ -38,6 +47,10 @@ public final class ShadowComposite {
                     GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, bb);
         }
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
+        GL11.glPixelStorei(GL11.GL_UNPACK_ROW_LENGTH, prevRowLen);
+        GL11.glPixelStorei(GL11.GL_UNPACK_ALIGNMENT, prevAlign);
+        GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_ROWS, prevSkipRows);
+        GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_PIXELS, prevSkipPixels);
     }
 
     public static void draw() {
