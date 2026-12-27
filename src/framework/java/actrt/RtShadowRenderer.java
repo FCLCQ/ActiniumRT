@@ -33,7 +33,7 @@ public final class RtShadowRenderer {
 
     @SubscribeEvent
     public void onWorldLast(RenderWorldLastEvent event) {
-        ProjectionInfo.capture();
+        ProjectionInfo.capture(event.getPartialTicks());
     }
 
     @SubscribeEvent

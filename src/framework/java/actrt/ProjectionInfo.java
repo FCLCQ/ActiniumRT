@@ -1,5 +1,9 @@
 package actrt;
 
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.util.math.MathHelper;
+import org.joml.Matrix4f;
 import org.lwjgl.BufferUtils;
 import org.lwjgl.opengl.GL11;
 
@@ -10,6 +14,10 @@ public final class ProjectionInfo {
     public static volatile float near = 0.05f;
     public static volatile float far = 256.0f;
     private static final FloatBuffer MAT = BufferUtils.createFloatBuffer(16);
+    /** RenderWorldLast 时 GL 里的真实投影矩阵（含动态 FOV / 疾跑 FOV 修正）。 */
+    private static volatile float[] capturedProjection;
+    /** 与 capturedProjection 同一帧的 partialTicks。 */
+    private static volatile float capturedPartial = Float.NaN;
 
     private ProjectionInfo() {}
 
@@ -19,9 +27,19 @@ public final class ProjectionInfo {
      * 而 GUI 阶段看到的是正交矩阵。
      */
     public static void capture() {
+        capture(net.minecraft.client.Minecraft.getMinecraft().getRenderPartialTicks());
+    }
+
+    /** RenderWorldLast 调用：记录世界投影与当帧 partialTicks。 */
+    public static void capture(float partialTicks) {
+        capturedPartial = partialTicks;
         try {
             MAT.clear();
             GL11.glGetFloatv(GL11.GL_PROJECTION_MATRIX, MAT);
+            float[] projCopy = new float[16];
+            MAT.get(projCopy);
+            capturedProjection = projCopy;
+            MAT.rewind();
             float m10 = MAT.get(10); // [2][2]
             float m11 = MAT.get(11); // [2][3]，透视投影时为 -1
             float m14 = MAT.get(14); // [3][2]
@@ -55,8 +73,56 @@ public final class ProjectionInfo {
             net.minecraft.util.math.Vec3d eye = cam.getPositionEyes(partial);
 
             // 相机朝向：yaw/pitch 插值，构造视图矩阵
-            float yaw = cam.prevRotationYaw + (cam.rotationYaw - cam.prevRotationYaw) * partial;
-            float pitch = cam.prevRotationPitch + (cam.rotationPitch - cam.prevRotationPitch) * partial;
+            float usePartial = Float.isNaN(capturedPartial) ? partial : capturedPartial;
+            float yaw = cam.prevRotationYaw + (cam.rotationYaw - cam.prevRotationYaw) * usePartial;
+            float pitch = cam.prevRotationPitch + (cam.rotationPitch - cam.prevRotationPitch) * usePartial;
+            // 走 JOML：真实投影矩阵（动态 FOV）+ 原版 view bobbing 的 translate/rotate，
+            // 再做 pitch/yaw 与平移。1.12.2 走路时原版会对 modelview 施加最高 5° 的
+            // bobbing 旋转和 0.5 格平移；忽略它会让深度重建的世界坐标整体歪掉，
+            // 阴影在移动时出现大块错位/横纹、停下才恢复。
+            try {
+                Matrix4f view = new Matrix4f();
+                if (mc.gameSettings.viewBobbing && cam instanceof EntityPlayer) {
+                    EntityPlayer p = (EntityPlayer) cam;
+                    float f = p.distanceWalkedModified - p.prevDistanceWalkedModified;
+                    float f1 = -(p.distanceWalkedModified + f * usePartial);
+                    float f2 = p.prevCameraYaw + (p.cameraYaw - p.prevCameraYaw) * usePartial;
+                    float f3 = p.prevCameraPitch + (p.cameraPitch - p.prevCameraPitch) * usePartial;
+                    float a = f1 * (float) Math.PI;
+                    view.translate(MathHelper.sin(a) * f2 * 0.5F, -Math.abs(MathHelper.cos(a) * f2) * 0.5F, 0.0F);
+                    view.rotate((float) Math.toRadians(MathHelper.sin(a) * f2 * 3.0F), 0f, 0f, 1f);
+                    view.rotate((float) Math.toRadians(Math.abs(MathHelper.cos(a - 0.2F) * f2) * 5.0F), 1f, 0f, 0f);
+                    view.rotate((float) Math.toRadians(f3), 1f, 0f, 0f);
+                }
+                view.rotate((float) Math.toRadians(pitch), 1f, 0f, 0f);
+                view.rotate((float) Math.toRadians(yaw + 180.0F), 0f, 1f, 0f);
+                view.translate((float) -eye.x, (float) -eye.y, (float) -eye.z);
+
+                Matrix4f proj = new Matrix4f();
+                float[] pcopy = capturedProjection;
+                if (pcopy != null) {
+                    proj.set(pcopy);
+                } else {
+                    float fov = mc.gameSettings.fovSetting;
+                    if (fov < 30f) fov = 70f;
+                    int dw = mc.displayWidth > 0 ? mc.displayWidth : 1200;
+                    int dh = mc.displayHeight > 0 ? mc.displayHeight : 540;
+                    float aspect = (float) dw / Math.max(1, dh);
+                    float ff = (float) (1.0 / Math.tan(Math.toRadians(fov) / 2.0));
+                    proj.identity();
+                    proj.m00(ff / aspect); proj.m11(ff);
+                    proj.m22((far + near) / (near - far)); proj.m23(-1f);
+                    proj.m32((2f * far * near) / (near - far)); proj.m33(0f);
+                }
+                Matrix4f vp = proj.mul(view);
+                if (Math.abs(vp.determinant()) < 1e-12f) return null;
+                vp.invert();
+                float[] result = new float[16];
+                vp.get(result);
+                return result;
+            } catch (Throwable ignored) {
+                // 退回下面的手算路径
+            }
             double ry = Math.toRadians(yaw), rp = Math.toRadians(pitch);
             double cy = Math.cos(ry), sy = Math.sin(ry);
             double cp = Math.cos(rp), sp = Math.sin(rp);
