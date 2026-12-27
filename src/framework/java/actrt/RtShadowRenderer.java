@@ -57,13 +57,19 @@ public final class RtShadowRenderer {
         CompatPack.ensureActive();
         if (event.getType() != RenderGameOverlayEvent.ElementType.ALL) return;
         if (!NativeBridge.isAvailable() || NativeBridge.hasAccel() != 1 || NativeBridge.hasRayQuery() != 1) return;
-        if (!RtWorld112.isReady() || !RtWorld112.hasAux()) return;
+        if (!RtWorld112.isReady() || !RtWorld112.hasAux()) {
+            warn("等待世界几何/TLAS 构建完成（阴影尚未启用）");
+            return;
+        }
         int w = Math.max(1, mc.displayWidth / 4);
         int h = Math.max(1, mc.displayHeight / 4);
-        if (!DepthCapture.capture(w, h)) return;
+        if (!DepthCapture.capture(w, h)) {
+            warn("深度捕获失败：需要 Iris/Angelica 延迟管线（兼容包尚未生效？）");
+            return;
+        }
         float partial = mc.getRenderPartialTicks();
         float[] invVP = ProjectionInfo.inverseViewProjection();
-        if (invVP == null) return;
+        if (invVP == null) { warn("相机逆视图投影矩阵不可用"); return; }
         Entity view = mc.getRenderViewEntity();
         if (view == null) return;
         Vec3d eye = view.getPositionEyes(partial);
@@ -105,7 +111,7 @@ public final class RtShadowRenderer {
         out.get(rgba);
         boolean any = false;
         for (int i = 0; i < rgba.length; i++) { if (rgba[i] != 0) { any = true; break; } }
-        if (!any) return; // 延迟读回尚未就绪/无深度：不画，避免整屏黑
+        if (!any) { warn("阴影像素缓冲为空（延迟读回尚未就绪/深度无效）"); return; }
         ShadowComposite.upload(w, h, rgba);
         ShadowComposite.draw();
         if (!loggedEnabled) {
