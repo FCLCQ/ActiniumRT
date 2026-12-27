@@ -86,7 +86,7 @@ jobs:
       - name: 校验 jar 布局与元数据
         run: |
           set -euo pipefail
-          jar=$(ls build/libs/*.jar | grep -v -- '-dev\.jar$')
+          jar=$(ls build/libs/*.jar | grep -v -- '-dev\.jar$' | grep -v -- '-framework\.jar$')
           echo "检查 $jar"
           python3 - "$jar" <<'PY'
           import json, sys, zipfile
@@ -105,7 +105,7 @@ jobs:
       - name: 版本一致性（Gradle / @Mod / mcmod.info）
         run: |
           set -euo pipefail
-          jar=$(ls build/libs/*.jar | grep -v -- '-dev\.jar$')
+          jar=$(ls build/libs/*.jar | grep -v -- '-dev\.jar$' | grep -v -- '-framework\.jar$')
           gradle=$(sed -n "s/^version = '\([0-9.]*\)'.*/\1/p" build.gradle)
           java=$(sed -n 's/.*version = "\([0-9.]*\)".*/\1/p' src/framework/java/actrt/ActiniumRt.java | head -1)
           meta=$(python3 -c "import json,sys,zipfile; print(json.loads(zipfile.ZipFile(sys.argv[1]).read('mcmod.info'))['modList'][0]['version'])" "$jar")
