@@ -17,6 +17,7 @@ public final class ShadowComposite {
     private static int texture;
     private static int texW, texH;
     private static boolean warned;
+    private static boolean loggedState;
 
     private ShadowComposite() {}
 
@@ -46,6 +47,11 @@ public final class ShadowComposite {
         boolean prevBlend = GL11.glIsEnabled(GL11.GL_BLEND);
         boolean prevDepth = GL11.glIsEnabled(GL11.GL_DEPTH_TEST);
         boolean prevDepthMask = GL11.glGetBoolean(GL11.GL_DEPTH_WRITEMASK);
+        boolean prevScissor = GL11.glIsEnabled(GL11.GL_SCISSOR_TEST);
+        java.nio.IntBuffer scissorBox = org.lwjgl.BufferUtils.createIntBuffer(4);
+        GL11.glGetIntegerv(GL11.GL_SCISSOR_BOX, scissorBox);
+        java.nio.IntBuffer viewport = org.lwjgl.BufferUtils.createIntBuffer(4);
+        GL11.glGetIntegerv(GL11.GL_VIEWPORT, viewport);
         int prevSrcRgb = GL11.glGetInteger(GL14.GL_BLEND_SRC_RGB);
         int prevDstRgb = GL11.glGetInteger(GL14.GL_BLEND_DST_RGB);
         int prevSrcA = GL11.glGetInteger(GL14.GL_BLEND_SRC_ALPHA);
@@ -54,9 +60,25 @@ public final class ShadowComposite {
             ScaledResolution sr = new ScaledResolution(mc);
             double w = sr.getScaledWidth_double();
             double h = sr.getScaledHeight_double();
+            if (!loggedState) {
+                loggedState = true;
+                FrameworkMod.LOG.info("[actrt] 阴影合成状态 gui={}x{} effect={}x{} viewport=[{},{},{},{}] scissorEn={} box=[{},{},{},{}]",
+                        (int) w, (int) h, texW, texH, viewport.get(0), viewport.get(1), viewport.get(2), viewport.get(3),
+                        prevScissor, scissorBox.get(0), scissorBox.get(1), scissorBox.get(2), scissorBox.get(3));
+            }
+            // 不依赖调用方留下的投影与裁剪状态：自己设置 GUI 正交投影并关闭 scissor。
+            // 1.12.2 + Angelica 的 HUD 阶段有可能残留裁剪框，之前只覆盖屏幕下方一条。
+            if (prevScissor) GL11.glDisable(GL11.GL_SCISSOR_TEST);
             GlStateManager.disableDepth();
             GlStateManager.depthMask(false);
             GlStateManager.enableBlend();
+            GlStateManager.matrixMode(GL11.GL_PROJECTION);
+            GlStateManager.pushMatrix();
+            GlStateManager.loadIdentity();
+            GlStateManager.ortho(0.0D, w, h, 0.0D, 1000.0D, 3000.0D);
+            GlStateManager.matrixMode(GL11.GL_MODELVIEW);
+            GlStateManager.pushMatrix();
+            GlStateManager.loadIdentity();
             // RGB: dst * src（src = 阴影系数；加色混合的乘法等价式 ZERO/SRC_COLOR）
             // A: dst * 1
             GlStateManager.tryBlendFuncSeparate(GL11.GL_ZERO, GL11.GL_SRC_COLOR, GL11.GL_ZERO, GL11.GL_ONE);
@@ -70,10 +92,15 @@ public final class ShadowComposite {
             bb.pos(w, 0, 0).tex(1, 1).endVertex();
             bb.pos(0, 0, 0).tex(0, 1).endVertex();
             tess.draw();
+            GlStateManager.matrixMode(GL11.GL_PROJECTION);
+            GlStateManager.popMatrix();
+            GlStateManager.matrixMode(GL11.GL_MODELVIEW);
+            GlStateManager.popMatrix();
             GlStateManager.tryBlendFuncSeparate(prevSrcRgb, prevDstRgb, prevSrcA, prevDstA);
             if (prevBlend) GlStateManager.enableBlend(); else GlStateManager.disableBlend();
             if (prevDepth) GlStateManager.enableDepth(); else GlStateManager.disableDepth();
             GlStateManager.depthMask(prevDepthMask);
+            if (prevScissor) GL11.glEnable(GL11.GL_SCISSOR_TEST);
         } catch (Throwable t) {
             if (!warned) { warned = true; FrameworkMod.LOG.warn("shadow composite failed", t); }
         }
