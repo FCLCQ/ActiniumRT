@@ -64,7 +64,9 @@ public final class WorldGeometry {
 
     // 每段几何/辅助顶点上限；一个段 16^3，正常远低于此（地面段约 1~2k 顶点）
     private static final int MAX_VERTS = 16384;
-    private static final int AUX_SLOT_WORDS = MAX_VERTS * 3;
+    // 每个顶点 6 个 uint：u, v, 材质号, nx, ny, nz（法线为世界朝向的浮点位模式）
+    private static final int AUX_STRIDE = 6;
+    private static final int AUX_SLOT_WORDS = MAX_VERTS * AUX_STRIDE;
     private static final int AUX_VERT_WORDS = MAX_SLOTS * AUX_SLOT_WORDS;
     private static final int AUX_VERT_BYTES = AUX_VERT_WORDS * 4;
 
@@ -346,7 +348,7 @@ public final class WorldGeometry {
         if (rc == 0) rc = NativeBridge.uploadBuffer(vbuf, bb, floats * 4);
         if (rc == 0) rc = NativeBridge.buildBlas(blas, vbuf, vertexCount, false);
         if (rc == 0) {
-            int auxWords = vertexCount * 3;
+            int auxWords = vertexCount * AUX_STRIDE;
             ByteBuffer ab = ByteBuffer.allocateDirect(auxWords * 4).order(ByteOrder.LITTLE_ENDIAN);
             ab.asIntBuffer().put(COLLECTOR.aux, 0, auxWords);
             rc = NativeBridge.uploadBufferRange(AUX_VERT_BUF, ab,
@@ -517,20 +519,25 @@ public final class WorldGeometry {
      */
     private static final class Collector implements BlockQuadOutput {
         final float[] pos = new float[MAX_VERTS * 3];
-        final int[] aux = new int[MAX_VERTS * 3];
+        final int[] aux = new int[MAX_VERTS * AUX_STRIDE];
         int vcount;
         boolean truncated;
 
         void reset() { vcount = 0; truncated = false; }
 
-        private void emit(float x, float y, float z, Vector3fc p, float u, float v, int mat) {
+        private void emit(float x, float y, float z, Vector3fc p, float u, float v, int mat,
+                          float nx, float ny, float nz) {
             int pi = vcount * 3;
             pos[pi] = x + p.x();
             pos[pi + 1] = y + p.y();
             pos[pi + 2] = z + p.z();
-            aux[pi] = Float.floatToIntBits(u);
-            aux[pi + 1] = Float.floatToIntBits(v);
-            aux[pi + 2] = mat;
+            int ai = vcount * AUX_STRIDE;
+            aux[ai] = Float.floatToIntBits(u);
+            aux[ai + 1] = Float.floatToIntBits(v);
+            aux[ai + 2] = mat;
+            aux[ai + 3] = Float.floatToIntBits(nx);
+            aux[ai + 4] = Float.floatToIntBits(ny);
+            aux[ai + 5] = Float.floatToIntBits(nz);
             vcount++;
         }
 
@@ -550,17 +557,32 @@ public final class WorldGeometry {
             }
             Vector3fc p0 = quad.position0(), p1 = quad.position1(), p2 = quad.position2(), p3 = quad.position3();
             long q0 = quad.packedUV(0), q1 = quad.packedUV(1), q2 = quad.packedUV(2), q3 = quad.packedUV(3);
+            // 平面四边形法线：cross(p1-p0, p2-p0)；用 quad.direction() 定朝向（null 表示交叉/双面模型）
+            float e1x = p1.x() - p0.x(), e1y = p1.y() - p0.y(), e1z = p1.z() - p0.z();
+            float e2x = p2.x() - p0.x(), e2y = p2.y() - p0.y(), e2z = p2.z() - p0.z();
+            float nx = e1y * e2z - e1z * e2y;
+            float ny = e1z * e2x - e1x * e2z;
+            float nz = e1x * e2y - e1y * e2x;
+            float nl = (float) Math.sqrt(nx * nx + ny * ny + nz * nz);
+            if (nl > 1e-12f) { nx /= nl; ny /= nl; nz /= nl; }
+            else { nx = 0f; ny = 1f; nz = 0f; }
+            net.minecraft.core.Direction dir = quad.direction();
+            if (dir != null) {
+                float d = nx * dir.getStepX() + ny * dir.getStepY() + nz * dir.getStepZ();
+                if (d < 0f) { nx = -nx; ny = -ny; nz = -nz; }
+            }
             // 顶点顺序与三角形索引一致：0,1,2, 0,2,3
-            emitQuadVertex(x, y, z, p0, q0, mat, u0, v0, uw, vh);
-            emitQuadVertex(x, y, z, p1, q1, mat, u0, v0, uw, vh);
-            emitQuadVertex(x, y, z, p2, q2, mat, u0, v0, uw, vh);
-            emitQuadVertex(x, y, z, p0, q0, mat, u0, v0, uw, vh);
-            emitQuadVertex(x, y, z, p2, q2, mat, u0, v0, uw, vh);
-            emitQuadVertex(x, y, z, p3, q3, mat, u0, v0, uw, vh);
+            emitQuadVertex(x, y, z, p0, q0, mat, u0, v0, uw, vh, nx, ny, nz);
+            emitQuadVertex(x, y, z, p1, q1, mat, u0, v0, uw, vh, nx, ny, nz);
+            emitQuadVertex(x, y, z, p2, q2, mat, u0, v0, uw, vh, nx, ny, nz);
+            emitQuadVertex(x, y, z, p0, q0, mat, u0, v0, uw, vh, nx, ny, nz);
+            emitQuadVertex(x, y, z, p2, q2, mat, u0, v0, uw, vh, nx, ny, nz);
+            emitQuadVertex(x, y, z, p3, q3, mat, u0, v0, uw, vh, nx, ny, nz);
         }
 
         private void emitQuadVertex(float x, float y, float z, Vector3fc p, long packedUV,
-                                    int mat, float u0, float v0, float uw, float vh) {
+                                    int mat, float u0, float v0, float uw, float vh,
+                                    float nx, float ny, float nz) {
             float u = 0f, v = 0f;
             if (mat > 0) {
                 float au = Float.intBitsToFloat((int) packedUV);
@@ -570,7 +592,7 @@ public final class WorldGeometry {
                 if (u < 0f) u = 0f; else if (u > 1f) u = 1f;
                 if (v < 0f) v = 0f; else if (v > 1f) v = 1f;
             }
-            emit(x, y, z, p, u, v, mat);
+            emit(x, y, z, p, u, v, mat, nx, ny, nz);
         }
     }
 }

@@ -1,0 +1,104 @@
+#version 460 core
+// M1：全屏硬件主射线。
+// 每个像素从相机发射主射线，ray_query 查询 TLAS（非不透明几何 + alpha 裁剪），
+// 输出最近命中表面的世界法线（RGB = n*0.5+0.5）与命中标志（A=1；未命中背景为深色）。
+// 这是路径追踪阶段的第一步：M2 会在同一主射线结果上接材质、直接光与遮挡。
+#extension GL_EXT_ray_query : require
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) buffer OutBuf { vec4 outColor[]; } o;
+layout(binding = 2) uniform accelerationStructureEXT scene;
+layout(binding = 5) readonly buffer RtHeader { uint hdr[]; } rh;
+layout(binding = 6) readonly buffer RtAux { uint aux[]; } ra;
+
+layout(push_constant) uniform PC {
+    ivec4 size;       // xy = 输出分辨率（全屏时 = 主目标分辨率）；zw = 主目标分辨率
+    float time;
+    int depthValid;
+    int depthW;
+    int depthH;
+    vec4 sunDir;      // xyz = 指向太阳的世界方向
+    mat4 invViewProj; // 世界坐标 = invViewProj * (ndc, 1)
+    vec4 camPos;      // xyz = 相机世界坐标
+} pc;
+
+const int HDR_MAT_TABLE = 128;
+const int HDR_MAT_STRIDE = 4;
+const int HDR_MAT_MASK = 1152;
+const int MASK_WORDS = 32;
+const int AUX_SLOT_WORDS = 98304; // 16384 顶点 * 6 字 (u,v,mat,nx,ny,nz)
+
+vec3 worldFromNdc(vec2 ndc, float z) {
+    vec4 wp = pc.invViewProj * vec4(ndc, z, 1.0);
+    return wp.xyz / wp.w;
+}
+
+// 与 world_effect.comp 相同的 alpha 裁剪：返回该候选三角形是否有不透明像素命中。
+bool triangleAlphaOpaque(int inst, int prim, vec2 bc) {
+    int slot = int(rh.hdr[inst]);
+    int base = slot * AUX_SLOT_WORDS + prim * 18; // 3 顶点 * 6 字
+    uint mat = ra.aux[base + 2];
+    if (mat == 0u) return true;
+    float w0 = 1.0 - bc.x - bc.y;
+    float u = uintBitsToFloat(ra.aux[base + 0]) * w0
+            + uintBitsToFloat(ra.aux[base + 6]) * bc.x
+            + uintBitsToFloat(ra.aux[base + 12]) * bc.y;
+    float v = uintBitsToFloat(ra.aux[base + 1]) * w0
+            + uintBitsToFloat(ra.aux[base + 7]) * bc.x
+            + uintBitsToFloat(ra.aux[base + 13]) * bc.y;
+    int mw = int(rh.hdr[HDR_MAT_TABLE + int(mat) * HDR_MAT_STRIDE]);
+    int mh = int(rh.hdr[HDR_MAT_TABLE + int(mat) * HDR_MAT_STRIDE + 1]);
+    if (mw <= 0 || mh <= 0) return true;
+    int mx = clamp(int(u * float(mw)), 0, mw - 1);
+    int my = clamp(int(v * float(mh)), 0, mh - 1);
+    uint word = rh.hdr[HDR_MAT_MASK + int(mat) * MASK_WORDS + my];
+    return ((word >> mx) & 1u) != 0u;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = pc.size.xy;
+    if (p.x >= sz.x || p.y >= sz.y) return;
+    vec2 uv = (vec2(p) + 0.5) / vec2(sz);
+    vec2 ndc = uv * 2.0 - 1.0;
+    // 游戏是反向 Z：z=1 是近平面，z=0 是远平面；相机的世界射线从近平面指向远平面。
+    vec3 pNear = worldFromNdc(ndc, 1.0);
+    vec3 pFar = worldFromNdc(ndc, 0.0);
+    vec3 origin = pNear;
+    vec3 dir = normalize(pFar - pNear);
+
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, scene, 0, 0xFF, origin, 0.0, dir, 1.0e5);
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+        int inst = int(rayQueryGetIntersectionInstanceIdEXT(rq, false));
+        int prim = int(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
+        vec2 bc = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+        if (triangleAlphaOpaque(inst, prim, bc)) {
+            // 主射线需要最近命中：确认 alpha 通过的候选，让 ray query 继续找更近的。
+            rayQueryConfirmIntersectionEXT(rq);
+        }
+    }
+
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+        o.outColor[p.y * sz.x + p.x] = vec4(0.04, 0.05, 0.08, 0.0);
+        return;
+    }
+
+    int inst = int(rayQueryGetIntersectionInstanceIdEXT(rq, true));
+    int prim = int(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+    vec2 bc = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+    int slot = int(rh.hdr[inst]);
+    int base = slot * AUX_SLOT_WORDS + prim * 18;
+    vec3 n0 = vec3(uintBitsToFloat(ra.aux[base + 3]), uintBitsToFloat(ra.aux[base + 4]),
+                   uintBitsToFloat(ra.aux[base + 5]));
+    vec3 n1 = vec3(uintBitsToFloat(ra.aux[base + 9]), uintBitsToFloat(ra.aux[base + 10]),
+                   uintBitsToFloat(ra.aux[base + 11]));
+    vec3 n2 = vec3(uintBitsToFloat(ra.aux[base + 15]), uintBitsToFloat(ra.aux[base + 16]),
+                   uintBitsToFloat(ra.aux[base + 17]));
+    float w0 = 1.0 - bc.x - bc.y;
+    vec3 n = normalize(n0 * w0 + n1 * bc.x + n2 * bc.y);
+    // 主射线调试视图：法线朝向相机，可见面统一显示；M2 会按真实朝向计算光照。
+    if (dot(n, dir) > 0.0) n = -n;
+    o.outColor[p.y * sz.x + p.x] = vec4(n * 0.5 + 0.5, 1.0);
+}

@@ -201,6 +201,9 @@ public final class NativeBridge {
      */
     public static native int endFrameCompose(long mainColorView, int mainWidth, int mainHeight, int width, int height);
 
+    /** M1 调试：结束一帧并以覆盖模式显示主射线命中信息（pathtrace 法线视图）。 */
+    public static native int endFrameComposeRaw(long mainColorView, int mainWidth, int mainHeight, int width, int height);
+
     /** 放弃当前已 beginFrame 但尚未结束的一帧（出错兜底）。 */
     public static native int abortFrame();
 }

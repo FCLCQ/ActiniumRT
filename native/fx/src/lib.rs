@@ -213,6 +213,7 @@ struct Gpu {
     /// 合成到主颜色用的 graphics 管线 / render pass / framebuffer 缓存。
     compose_layout: vk::PipelineLayout,
     compose_pipeline: vk::Pipeline,
+    compose_debug_pipeline: vk::Pipeline,
     compose_rp: vk::RenderPass,
     compose_fb: vk::Framebuffer,
     compose_fb_view: u64,
@@ -301,12 +302,13 @@ impl Gpu {
         // 编译和磁盘缓存共用同一个 cache 实例：每个 pass 新建 cache 会让保存的
         // 文件失去意义（它从未记录过已编译的 PSO）。
         let cache = Self::load_cache(&device);
-        let blobs: [&[u8]; 5] = [
+        let blobs: [&[u8]; 6] = [
             include_bytes!("../shaders/effect.spv"),
             include_bytes!("../shaders/pass_vignette.spv"),
             include_bytes!("../shaders/debug_probe.spv"),
             include_bytes!("../shaders/shadow_probe.spv"),
             include_bytes!("../shaders/world_effect.spv"),
+            include_bytes!("../shaders/pathtrace.spv"),
         ];
         for i in 0..blobs.len() {
             let mut spv = std::io::Cursor::new(blobs[i]);
@@ -391,6 +393,11 @@ impl Gpu {
             .color_write_mask(vk::ColorComponentFlags::RGBA)];
         let compose_blend = vk::PipelineColorBlendStateCreateInfo::default()
             .attachments(&compose_blend_attach);
+        // 调试视图（M1 pathtrace 法线可视化）使用覆盖写入：不混合，直接把 RGB 写到主颜色。
+        let compose_blend_attach_over = [vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(false).color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let compose_blend_over = vk::PipelineColorBlendStateCreateInfo::default()
+            .attachments(&compose_blend_attach_over);
         let compose_dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
         let compose_dynamic = vk::PipelineDynamicStateCreateInfo::default()
             .dynamic_states(&compose_dynamic_states);
@@ -406,8 +413,22 @@ impl Gpu {
             .layout(compose_layout)
             .render_pass(compose_rp)
             .subpass(0)];
+        let compose_ci_over = [vk::GraphicsPipelineCreateInfo::default()
+            .stages(&compose_stages)
+            .vertex_input_state(&compose_vertex_input)
+            .input_assembly_state(&compose_input_assembly)
+            .viewport_state(&compose_viewport_state)
+            .rasterization_state(&compose_raster)
+            .multisample_state(&compose_multisample)
+            .color_blend_state(&compose_blend_over)
+            .dynamic_state(&compose_dynamic)
+            .layout(compose_layout)
+            .render_pass(compose_rp)
+            .subpass(0)];
         let compose_pipeline = device.create_graphics_pipelines(cache, &compose_ci, None)
             .map_err(|(_, e)| format!("compose pipeline: {:?}", e))?[0];
+        let compose_debug_pipeline = device.create_graphics_pipelines(cache, &compose_ci_over, None)
+            .map_err(|(_, e)| format!("compose debug pipeline: {:?}", e))?[0];
 
         info.push_str(&format!(" as={} rayQuery={}", has_as, has_rq));
         let as_loader = if has_as {
@@ -447,7 +468,7 @@ impl Gpu {
                  pass_us: Vec::new(), pending_passes: [0; 2],
                  out_format: 0, device_info: info, last_dispatch_us: 0, last_readback_us: 0,
                  depth_w: 0, depth_h: 0,
-                 compose_layout, compose_pipeline, compose_rp,
+                 compose_layout, compose_pipeline, compose_debug_pipeline, compose_rp,
                  compose_fb: vk::Framebuffer::null(), compose_fb_view: 0, compose_fb_w: 0, compose_fb_h: 0,
                  cache, own };
         // binding 3 必须始终有效：Java 侧没有 depth 时用一个 1 个 float 的零缓冲代替。
@@ -1077,7 +1098,7 @@ impl Gpu {
     /// 结束一帧：把 out_buf 里的效果结果用 graphics pass 覆盖到游戏主颜色，提交并等待完成。
     /// 调用前主颜色/深度已由 Java 侧（引擎 submit）提交到 GPU，且本命令缓冲在其后执行。
     unsafe fn frame_end_compose(&mut self, main_view: u64, main_w: u32, main_h: u32,
-                                w: usize, h: usize) -> Result<(), String> {
+                                w: usize, h: usize, overwrite: bool) -> Result<(), String> {
         if !self.frame_open { return Err("frame not open".into()); }
         if main_view == 0 || main_w == 0 || main_h == 0 || w == 0 || h == 0 { return Err("bad compose args".into()); }
         let n = w * h;
@@ -1119,7 +1140,8 @@ impl Gpu {
             extent: vk::Extent2D { width: main_w, height: main_h } }];
         self.device.cmd_set_viewport(cb, 0, &viewport);
         self.device.cmd_set_scissor(cb, 0, &scissor);
-        self.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.compose_pipeline);
+        let compose = if overwrite { self.compose_debug_pipeline } else { self.compose_pipeline };
+        self.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, compose);
         self.device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS,
             self.compose_layout, 0, &[self.desc_set], &[]);
         let pc: [u32; 4] = [w as u32, h as u32, main_w, main_h];
@@ -1375,6 +1397,7 @@ impl Drop for Gpu {
             if self.compose_fb != vk::Framebuffer::null() { dev.destroy_framebuffer(self.compose_fb, None); self.destroyed += 1; }
             if self.compose_rp != vk::RenderPass::null() { dev.destroy_render_pass(self.compose_rp, None); self.destroyed += 1; }
             if self.compose_pipeline != vk::Pipeline::null() { dev.destroy_pipeline(self.compose_pipeline, None); self.destroyed += 1; }
+            if self.compose_debug_pipeline != vk::Pipeline::null() { dev.destroy_pipeline(self.compose_debug_pipeline, None); self.destroyed += 1; }
             for p in self.pipelines.drain(..) { dev.destroy_pipeline(p, None); self.destroyed += 1; }
             for sh in self.shaders.drain(..) { dev.destroy_shader_module(sh, None); self.destroyed += 1; }
             for f in self.fence { if f != vk::Fence::null() { dev.destroy_fence(f, None); self.destroyed += 1; } }
@@ -1560,10 +1583,30 @@ pub extern "system" fn Java_actrt_NativeBridge_endFrameCompose(
     match g.0.as_mut() {
         Some(gpu) => match unsafe {
             gpu.frame_end_compose(main_view as u64, main_w as u32, main_h as u32,
-                width as usize, height as usize)
+                width as usize, height as usize, false)
         } {
             Ok(()) => 0,
             Err(e) => { log(&format!("compose failed: {}", e)); 3 }
+        },
+        None => 5,
+    }
+}
+
+/// 结束一帧并以覆盖模式合成（M1 pathtrace 调试视图：直接显示 RGB 命中信息）。
+#[no_mangle]
+pub extern "system" fn Java_actrt_NativeBridge_endFrameComposeRaw(
+    _env: *mut c_void, _this: *mut c_void, main_view: i64,
+    main_w: i32, main_h: i32, width: i32, height: i32,
+) -> i32 {
+    if main_view == 0 || main_w <= 0 || main_h <= 0 || width <= 0 || height <= 0 { return 2; }
+    let mut g = GPU.lock().unwrap();
+    match g.0.as_mut() {
+        Some(gpu) => match unsafe {
+            gpu.frame_end_compose(main_view as u64, main_w as u32, main_h as u32,
+                width as usize, height as usize, true)
+        } {
+            Ok(()) => 0,
+            Err(e) => { log(&format!("compose raw failed: {}", e)); 3 }
         },
         None => 5,
     }

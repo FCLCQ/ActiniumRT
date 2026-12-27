@@ -22,12 +22,16 @@ import java.nio.ByteBuffer;
 public final class EffectRunner {
     private static final File OFF_FILE = new File("/storage/emulated/0/FCL/.minecraft/actrt-effect-off");
     private static final int PASS_WORLD_EFFECT = 4;
+    private static final int PASS_PATHTRACE = 5;
+    // M1 调试开关：存在此文件时用全屏主射线（pathtrace）法线视图覆盖显示，验证主射线/命中。
+    private static final File PT_DEBUG_FILE = new File("/storage/emulated/0/FCL/.minecraft/actrt-pt-debug");
     private static final double SCALE = 0.5;
     // 与探针保持 64x36：避免每帧在 1x1 与 64x36 之间重建场景上传纹理。
     private static final int DUMMY_W = 64, DUMMY_H = 36;
     private static final ByteBuffer DUMMY_SCENE = ByteBuffer.allocateDirect(DUMMY_W * DUMMY_H * 4);
     private static boolean disabled;
     private static boolean loggedOn;
+    private static int loggedMode = -1;
     private static int failCount;
     private static long lastLogMs;
     private static long lastUnavailableLogMs;
@@ -67,8 +71,9 @@ public final class EffectRunner {
             int mainW = rt.width, mainH = rt.height;
             if (mainW <= 0 || mainH <= 0) return;
             if (!CameraData.update(camera, sunAngle)) return;
-            int ew = Math.max(1, (int) (mainW * SCALE));
-            int eh = Math.max(1, (int) (mainH * SCALE));
+            boolean debugPrimary = PT_DEBUG_FILE.exists();
+            int ew = debugPrimary ? mainW : Math.max(1, (int) (mainW * SCALE));
+            int eh = debugPrimary ? mainH : Math.max(1, (int) (mainH * SCALE));
 
             // 世界渲染和深度捕获的命令还在引擎的命令缓冲里；先提交，后面的合成才会排在它们之后。
             RenderSystem.getDevice().createCommandEncoder().submit();
@@ -84,15 +89,32 @@ public final class EffectRunner {
             int b = NativeBridge.beginFrame(DUMMY_W, DUMMY_H, DUMMY_SCENE, null, 0, 0);
             if (b != 0) throw new IllegalStateException("beginFrame rc=" + b);
             opened = true;
-            int p = NativeBridge.framePass(PASS_WORLD_EFFECT, ew, eh, (float) (System.nanoTime() * 1e-9));
-            if (p != 0) throw new IllegalStateException("framePass rc=" + p);
-            int e = NativeBridge.endFrameCompose(colorView.vkImageView(), mainW, mainH, ew, eh);
-            opened = false;
-            if (e != 0) throw new IllegalStateException("endFrameCompose rc=" + e);
-            if (!loggedOn) {
-                loggedOn = true;
-                Actrt.LOGGER.info("[actrt] 世界效果合成已启用 效果={}x{} 主目标={}x{} 阴影路径=硬件光追(TLAS)",
-                        ew, eh, mainW, mainH);
+            float t = (float) (System.nanoTime() * 1e-9);
+            if (debugPrimary) {
+                // M1：全屏主射线，输出命中法线可视化（覆盖主颜色）
+                int p = NativeBridge.framePass(PASS_PATHTRACE, mainW, mainH, t);
+                if (p != 0) throw new IllegalStateException("framePass(pathtrace) rc=" + p);
+                int e = NativeBridge.endFrameComposeRaw(colorView.vkImageView(), mainW, mainH, mainW, mainH);
+                opened = false;
+                if (e != 0) throw new IllegalStateException("endFrameComposeRaw rc=" + e);
+                if (loggedMode != 1) {
+                    loggedMode = 1;
+                    loggedOn = true;
+                    Actrt.LOGGER.info("[actrt] Pathtrace 主射线调试视图已启用 分辨率={}x{} 路径=硬件光追(TLAS+ray_query)",
+                            mainW, mainH);
+                }
+            } else {
+                int p = NativeBridge.framePass(PASS_WORLD_EFFECT, ew, eh, t);
+                if (p != 0) throw new IllegalStateException("framePass rc=" + p);
+                int e = NativeBridge.endFrameCompose(colorView.vkImageView(), mainW, mainH, ew, eh);
+                opened = false;
+                if (e != 0) throw new IllegalStateException("endFrameCompose rc=" + e);
+                if (loggedMode != 0) {
+                    loggedMode = 0;
+                    loggedOn = true;
+                    Actrt.LOGGER.info("[actrt] 世界效果合成已启用 效果={}x{} 主目标={}x{} 阴影路径=硬件光追(TLAS)",
+                            ew, eh, mainW, mainH);
+                }
             }
             failCount = 0;
         } catch (Throwable t) {
