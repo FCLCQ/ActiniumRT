@@ -73,6 +73,7 @@ public class Actrt implements ModInitializer, ClientModInitializer {
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             if (!deviceProbed) return;
             VoxelWorld.tick();
+            WorldGeometry.tick();
             if (++depthTicks < 120) return;
             depthTicks = 0;
             try {

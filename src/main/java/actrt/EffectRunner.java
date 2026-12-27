@@ -62,6 +62,9 @@ public final class EffectRunner {
             NativeBridge.bindExternalTexture(0, colorView.vkImageView(), colorTex.vkImage(), 0);
             NativeBridge.bindExternalTexture(1, depthView.vkImageView(), depthTex.vkImage(), 1);
             NativeBridge.bindBuffer(1, VoxelWorld.bufferId());
+            NativeBridge.bindBuffer(2, VoxelWorld.shapeBufferId());
+            int accelId = WorldGeometry.tlasReady() ? WorldGeometry.tlasId() : 0;
+            NativeBridge.bindAccel(accelId);
             int b = NativeBridge.beginFrame(DUMMY_W, DUMMY_H, DUMMY_SCENE, null, 0, 0);
             if (b != 0) throw new IllegalStateException("beginFrame rc=" + b);
             opened = true;
@@ -94,6 +97,8 @@ public final class EffectRunner {
                 NativeBridge.bindExternalTexture(0, 0, 0, 1);
                 NativeBridge.bindExternalTexture(1, 0, 0, 1);
                 NativeBridge.bindBuffer(1, 0);
+                NativeBridge.bindBuffer(2, 0);
+                NativeBridge.bindAccel(0);
             } catch (Throwable ignored) {}
         }
     }

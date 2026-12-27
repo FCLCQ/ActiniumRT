@@ -257,12 +257,16 @@ impl Gpu {
             vk::DescriptorSetLayoutBinding::default().binding(3)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::FRAGMENT),
+            // binding 4：非完整方块的形状表（盒子数 + AABB 列表），见 VoxelWorld / world_effect.comp
+            vk::DescriptorSetLayoutBinding::default().binding(4)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
         ];
         let layout = device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding), None)
             .map_err(|e| format!("dsl: {:?}", e))?;
         let sizes = [
             vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(SLOTS + 1),
+                .descriptor_count(SLOTS + 2),
             vk::DescriptorPoolSize::default().ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(SLOTS),
             vk::DescriptorPoolSize::default().ty(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR).descriptor_count(1),
@@ -776,6 +780,20 @@ impl Gpu {
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .buffer_info(&b3_info));
 
+        // binding 4：方块形状表（bindBuffer 槽位 2 指定；未绑定时给 4 字节占位缓冲）。
+        let (b4, range4) = match self.bound_buffers[2] {
+            id if id != 0 => match self.resources.get(&id) {
+                Some((b, _, size)) => (*b, *size),
+                None => (self.dummy_depth, 4),
+            },
+            _ => (self.dummy_depth, 4),
+        };
+        let b4_info = [vk::DescriptorBufferInfo::default().buffer(b4).range(range4)];
+        writes.push(vk::WriteDescriptorSet::default()
+            .dst_set(self.desc_set).dst_binding(4)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&b4_info));
+
         // binding 2：加速结构。之前这里漏写了——描述符未写入时着色器拿到的是空结构，
         // ray_query 因此永远不命中，且不会报错。
         let mut as_info = vk::WriteDescriptorSetAccelerationStructureKHR::default();
@@ -942,7 +960,8 @@ impl Gpu {
         pc[11] = 0.0f32.to_bits();
         for i in 0..16 { pc[12 + i] = cam.inv_view_proj[i].to_bits(); }
         for i in 0..3 { pc[28 + i] = cam.cam_pos[i].to_bits(); }
-        pc[31] = 1.0f32.to_bits();
+        // camPos.w 复用为“本帧是否绑定了 TLAS”：1 = 走硬件光追 ray_query，0 = 体素 DDA 后备
+        pc[31] = if self.bound_accel != 0 { 1.0f32.to_bits() } else { 0.0f32.to_bits() };
         let pcbytes: &[u8] = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 128);
         let gx = (w as u32 + 7) / 8;
         let gy = (h as u32 + 7) / 8;

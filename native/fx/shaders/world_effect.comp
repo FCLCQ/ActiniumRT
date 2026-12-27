@@ -1,13 +1,18 @@
 #version 460 core
-// 26.4 试验效果（阴影遮罩版）：深度重建世界坐标 + 法线 + 体素 DDA 太阳阴影。
-// 与上一版不同：不再采样/重写整幅场景颜色，而是只输出一个阴影系数
-//（1.0 = 不变，<1 = 压暗），由 compose.frag 以“乘法混合”叠到主颜色上，
-// 这样只有真正被遮挡的像素会变暗，画面整体不会被压暗。
+// 26.4 阴影遮罩：深度重建世界坐标 + 法线 + 太阳阴影。
+// 只输出一个阴影系数（1.0 = 不变，<1 = 压暗），compose.frag 用乘法混合叠到主颜色，
+// 只有真正被遮挡的像素变暗。
+// 遮挡优先用硬件光追：binding 2 = TLAS（由 WorldGeometry 用方块实际渲染模型建 BLAS/TLAS），
+// ray_query 查真实网格；没有绑定 TLAS 时回退到体素 DDA（binding 3/4）。
+#extension GL_EXT_ray_query : require
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(binding = 0) buffer OutBuf { vec4 outColor[]; } o;
 layout(binding = 1) uniform sampler2D texs[4];             // 槽 1 = 主深度（外部图像，GENERAL）
+layout(binding = 2) uniform accelerationStructureEXT scene; // TLAS：真实模型网格（硬件光追）
 layout(binding = 3) readonly buffer WorldBuf { uint world[]; } wb;
+// 非完整方块形状表：float 小端；前 8 个 float 保留；每项 49 个 float = 盒子数 + 最多 8 个 AABB
+layout(binding = 4) readonly buffer ShapeBuf { float shapeF[]; } sb;
 
 layout(push_constant) uniform PC {
     ivec4 size;       // xy = 效果分辨率；zw = 主目标分辨率
@@ -29,6 +34,8 @@ const float SHADOW_FADE_END = 64.0;
 const float SHADOW_FACTOR = 0.55;
 const float RAY_MAX = 48.0;
 const int   DDA_STEPS = 96;
+const int   SHAPE_OFFSET = 8;   // 与 VoxelWorld.SHAPE_OFFSET 一致
+const int   SHAPE_STRIDE = 49;  // 1 + 8*6
 
 vec3 worldFromDepth(ivec2 q, float d, ivec2 mainSize) {
     vec2 uv = (vec2(q) + 0.5) / vec2(mainSize);
@@ -43,6 +50,38 @@ vec3 worldAt(ivec2 q, ivec2 mainSize) {
     return worldFromDepth(q, d, mainSize);
 }
 
+// 对一个非完整方块的 AABB 列表做射线求交（方块局部坐标 0..1）。
+bool hitShape(vec3 startWorld, vec3 dir, vec3 invDir, ivec3 cell, vec3 gridOrigin,
+              int shapeIdx, float maxDist) {
+    int base = SHAPE_OFFSET + shapeIdx * SHAPE_STRIDE;
+    int nb = int(sb.shapeF[base]);
+    if (nb <= 0) return false;
+    vec3 o = startWorld - (gridOrigin + vec3(cell));
+    for (int b = 0; b < nb; b++) {
+        int p = base + 1 + b * 6;
+        vec3 bmin = vec3(sb.shapeF[p], sb.shapeF[p + 1], sb.shapeF[p + 2]);
+        vec3 bmax = vec3(sb.shapeF[p + 3], sb.shapeF[p + 4], sb.shapeF[p + 5]);
+        vec3 t0 = (bmin - o) * invDir;
+        vec3 t1 = (bmax - o) * invDir;
+        vec3 tn3 = min(t0, t1);
+        vec3 tf3 = max(t0, t1);
+        float tn = max(max(tn3.x, tn3.y), tn3.z);
+        float tf = min(min(tf3.x, tf3.y), tf3.z);
+        if (tf >= max(tn, 0.0) && tn <= maxDist) return true;
+    }
+    return false;
+}
+
+// 硬件光追阴影：对 TLAS 查一条到太阳的射线，命中任意三角面即遮挡。
+bool traceShadowRT(vec3 startWorld, vec3 dir, float maxDist) {
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, scene, gl_RayFlagsTerminateOnFirstHitEXT, 0xFF,
+                          startWorld, 0.02, dir, maxDist);
+    while (rayQueryProceedEXT(rq)) {}
+    return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+// 体素 DDA 后备阴影（没有 TLAS 时用）。
 bool traceShadow(vec3 startWorld, vec3 dir, float maxDist) {
     ivec3 dims = ivec3(int(wb.world[3]), int(wb.world[4]), int(wb.world[5]));
     if (dims.x <= 0 || dims.y <= 0 || dims.z <= 0) return false;
@@ -56,6 +95,9 @@ bool traceShadow(vec3 startWorld, vec3 dir, float maxDist) {
     vec3 inv = vec3(dir.x != 0.0 ? 1.0 / abs(dir.x) : 1e30,
                     dir.y != 0.0 ? 1.0 / abs(dir.y) : 1e30,
                     dir.z != 0.0 ? 1.0 / abs(dir.z) : 1e30);
+    vec3 invDir = vec3(dir.x != 0.0 ? 1.0 / dir.x : 1e30,
+                       dir.y != 0.0 ? 1.0 / dir.y : 1e30,
+                       dir.z != 0.0 ? 1.0 / dir.z : 1e30);
     vec3 tMax;
     tMax.x = dir.x > 0.0 ? (float(cell.x + 1) - p.x) * inv.x : (dir.x < 0.0 ? (p.x - float(cell.x)) * inv.x : 1e30);
     tMax.y = dir.y > 0.0 ? (float(cell.y + 1) - p.y) * inv.y : (dir.y < 0.0 ? (p.y - float(cell.y)) * inv.y : 1e30);
@@ -72,7 +114,8 @@ bool traceShadow(vec3 startWorld, vec3 dir, float maxDist) {
         if (t > maxDist) return false;
         if (cell.x < 0 || cell.y < 0 || cell.z < 0 || cell.x >= dims.x || cell.y >= dims.y || cell.z >= dims.z) return false;
         uint v = wb.world[6 + (cell.z * dims.y + cell.y) * dims.x + cell.x];
-        if (v != 0u) return true;
+        if (v == 1u) return true;                 // 完整方块
+        if (v > 1u && hitShape(startWorld, dir, invDir, cell, origin, int(v) - 2, maxDist)) return true;
     }
     return false;
 }
@@ -105,7 +148,12 @@ void main() {
             if (dot(n, toCam) < 0.0) n = -n;
             vec3 sun = normalize(pc.sunDir.xyz);
             if (sun.y > 0.02) {
-                if (traceShadow(pC + n * 0.03, sun, RAY_MAX)) {
+                vec3 rayOrigin = pC + n * 0.03;
+                // camPos.w 由原生侧按本帧是否绑定 TLAS 填 1/0
+                bool blocked = pc.camPos.w > 0.5
+                        ? traceShadowRT(rayOrigin, sun, RAY_MAX)
+                        : traceShadow(rayOrigin, sun, RAY_MAX);
+                if (blocked) {
                     float fade = 1.0 - smoothstep(SHADOW_FADE_START, SHADOW_FADE_END, camDist);
                     factor = mix(1.0, SHADOW_FACTOR, fade);
                 }

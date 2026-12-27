@@ -1,6 +1,7 @@
 package actrt.mixin;
 
 import actrt.VoxelWorld;
+import actrt.WorldGeometry;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.block.state.BlockState;
@@ -20,12 +21,16 @@ public class ClientLevelMixin {
             at = @At("TAIL"))
     private void actrt$onServerBlock(BlockPos pos, BlockState state, int flags, CallbackInfo ci) {
         VoxelWorld.onBlockChanged(pos, state);
+        WorldGeometry.onBlockChanged(pos, state);
     }
 
     @Inject(method = "setBlock(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;II)Z",
             at = @At("RETURN"))
     private void actrt$onSetBlock(BlockPos pos, BlockState state, int flags, int recursionLeft,
                                   CallbackInfoReturnable<Boolean> cir) {
-        if (cir.getReturnValue()) VoxelWorld.onBlockChanged(pos, state);
+        if (cir.getReturnValue()) {
+            VoxelWorld.onBlockChanged(pos, state);
+            WorldGeometry.onBlockChanged(pos, state);
+        }
     }
 }
