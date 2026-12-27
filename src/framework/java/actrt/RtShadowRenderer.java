@@ -104,6 +104,14 @@ public final class RtShadowRenderer {
         if (rc != 0) { warn("绑定光追资源失败 rc=" + rc); return; }
         float t = (System.nanoTime() - startNs) / 1e9f;
         rc = NativeBridge.render(PASS_WORLD_EFFECT, w, h, t, w, h, scene, out, depth, w, h);
+        // 1.12.2 的 render() 是延迟一帧读回：直接使用 out 会拿到上一帧的遮罩，
+        // 相机移动/跳跃时上一帧遮罩与当前画面错位，表现为大块黑影/条纹。
+        // 阴影必须当帧对齐，所以这里显式等待刚提交的帧并读回当前遮罩。
+        // 注意顺序：等当前帧完成后再恢复描述符绑定，避免在命令缓冲仍在使用描述符集时改写它。
+        if (rc == 0) {
+            int wr = NativeBridge.waitReadback(w, h, out);
+            if (wr != 0 && wr != 1) warn("阴影同步读回失败 rc=" + wr);
+        }
         // 无论成功与否都把绑定恢复，避免影响其他通道/自检
         NativeBridge.bindAccel(0);
         NativeBridge.bindBuffer(4, 0);
