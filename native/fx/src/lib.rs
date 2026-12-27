@@ -922,7 +922,10 @@ impl Gpu {
                      sw: u32, sh: u32, scene: &[u8],
                      depth: Option<&[f32]>, dw: u32, dh: u32,
                      out: &mut [u8]) -> Result<(), String> {
-        // 单通道便捷路径：等价于 beginFrame + framePass + endFrame
+        // 单通道便捷路径：等价于 beginFrame + framePass + endFrame。
+        // 先确保输出/描述符已建立：否则首帧 dispatch 时 binding 0/3 还没写过，
+        // 驱动可能读到非法描述符（概率性黑帧/设备错误）。
+        self.ensure_out(w * h)?;
         self.frame_begin(sw, sh, scene, depth, dw, dh)?;
         if let Err(e) = self.frame_pass(pass, w, h, time) {
             self.frame_open = false;
