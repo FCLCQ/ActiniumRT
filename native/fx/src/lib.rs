@@ -1194,17 +1194,24 @@ pub extern "system" fn Java_actrt_NativeBridge_waitReadback(
     let mut g = GPU.lock().unwrap();
     match g.0.as_mut() {
         Some(gpu) => unsafe {
-            for slot in 0..2usize {
+            // 刚提交的"当前帧"是 1 - flip（frame_end 已翻转 flip 指向下一帧槽位）。
+            // 之前的实现按 0..2 顺序取第一个 pending：如果上一帧还没被收走，
+            // 会把上一帧的遮罩当成本帧返回，移动相机时出现两套阴影交替/闪烁。
+            let current = 1 - gpu.flip;
+            let mut chosen: Option<usize> = None;
+            for slot in [current, 1 - current] {
                 if !gpu.pending[slot] || gpu.fence[slot] == vk::Fence::null() { continue; }
                 if gpu.device.wait_for_fences(&[gpu.fence[slot]], true, 100_000_000).is_err() {
                     return 4;
                 }
                 gpu.device.reset_fences(&[gpu.fence[slot]]).ok();
-                gpu.read_slot(slot, buf, n);
+                if chosen.is_none() { chosen = Some(slot); }
                 gpu.pending[slot] = false;
-                return 0;
             }
-            1
+            match chosen {
+                Some(slot) => { gpu.read_slot(slot, buf, n); 0 }
+                None => 1,
+            }
         },
         None => 5,
     }

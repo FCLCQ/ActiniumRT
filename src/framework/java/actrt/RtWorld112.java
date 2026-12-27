@@ -81,6 +81,7 @@ public final class RtWorld112 {
     private static final Map<TextureAtlasSprite, Integer> MATERIALS = new HashMap<TextureAtlasSprite, Integer>();
     private static int matCount;
     private static boolean materialWarned;
+    private static final Set<String> GLASS_LOGGED = new HashSet<String>();
 
     private static final ByteBuffer POS_BUF = ByteBuffer.allocateDirect(MAX_VERTS * 3 * 4).order(ByteOrder.nativeOrder());
     private static final ByteBuffer AUX_BUF = ByteBuffer.allocateDirect(MAX_VERTS * AUX_STRIDE * 4).order(ByteOrder.nativeOrder());
@@ -448,7 +449,16 @@ public final class RtWorld112 {
             }
             rows[my] = row;
         }
-        if (!anyTransparent) { MATERIALS.put(sprite, 0); return 0; }
+        if (!anyTransparent) {
+            MATERIALS.put(sprite, 0);
+            try {
+                String n = sprite.getIconName();
+                if (n != null && n.toLowerCase().contains("glass") && GLASS_LOGGED.add(n)) {
+                    FrameworkMod.LOG.info("[actrt] 玻璃纹理 {} 无透明像素（阴影按完全不透明处理）", n);
+                }
+            } catch (Throwable ignored) {}
+            return 0;
+        }
         if (!anyOpaque) { MATERIALS.put(sprite, -1); return -1; }
         if (matCount >= MAT_MAX - 1) {
             MATERIALS.put(sprite, 0);
@@ -457,6 +467,16 @@ public final class RtWorld112 {
         }
         int mat = ++matCount;
         MATERIALS.put(sprite, mat);
+        String iconName = null;
+        try { iconName = sprite.getIconName(); } catch (Throwable ignored) {}
+        if (iconName != null && iconName.toLowerCase().contains("glass") && GLASS_LOGGED.add(iconName)) {
+            int transparent = 0, opaque = 0;
+            for (int i = 0; i < sw * sh; i++) {
+                if (((px[i] >>> 24) & 0xFF) == 0) transparent++; else opaque++;
+            }
+            FrameworkMod.LOG.info("[actrt] 玻璃纹理 {} {}x{} 透明={} 不透明={} mat={}",
+                    iconName, sw, sh, transparent, opaque, mat);
+        }
         headerDirty = true;
         int base = HDR_MAT_TABLE + mat * HDR_MAT_STRIDE;
         HEADER[base] = mw;

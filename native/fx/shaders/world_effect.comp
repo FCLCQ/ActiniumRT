@@ -98,19 +98,13 @@ void main() {
             vec3 toCam = pc.camPos.xyz - pC;
             float camDist = length(toCam);
             if (camDist <= CAM_MAX_DIST) {
-                vec3 posR = worldAt(p + ivec2(1, 0), sz);
-                vec3 posL = worldAt(p - ivec2(1, 0), sz);
-                vec3 posD = worldAt(p + ivec2(0, 1), sz);
-                vec3 posU = worldAt(p - ivec2(0, 1), sz);
-                vec3 dx = (distance(posR, pC) < distance(pC, posL)) ? (posR - pC) : (pC - posL);
-                vec3 dy = (distance(posD, pC) < distance(pC, posU)) ? (posD - pC) : (pC - posU);
-                vec3 n = cross(dx, dy);
-                float nl = length(n);
-                n = nl > 1e-12 ? n / nl : normalize(toCam);
-                if (dot(n, toCam) < 0.0) n = -n;
                 vec3 sun = normalize(pc.sunDir.xyz);
                 if (sun.y > 0.02) {
-                    bool blocked = traceShadowRT(pC + n * 0.03, sun, RAY_MAX);
+                    // 阴影射线只需离开表面：沿视线朝相机方向抬 3cm，天然位于可见面外侧。
+                    // 之前用邻域深度差分算法线，标准深度下远处差分噪声大，玻璃这类细镂空
+                    // 图案的阴影会逐帧抖动/闪烁；这里完全不再依赖深度法线。
+                    vec3 lift = normalize(pC - pc.camPos.xyz);
+                    bool blocked = traceShadowRT(pC - lift * 0.03, sun, RAY_MAX);
                     if (blocked) {
                         float fade = 1.0 - smoothstep(SHADOW_FADE_START, SHADOW_FADE_END, camDist);
                         factor = mix(1.0, SHADOW_FACTOR, fade);
