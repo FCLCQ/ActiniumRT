@@ -9,7 +9,8 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+import org.lwjgl.vulkan.VkDevice;
 
 import java.util.HashSet;
 import java.util.Set;
@@ -43,7 +44,7 @@ public class VulkanBackendMixin {
     @Inject(method = "createDevice(Lcom/mojang/renderpearl/backend/vulkan/init/FeatureSet;Lcom/mojang/renderpearl/backend/vulkan/VulkanPhysicalDevice;)Lorg/lwjgl/vulkan/VkDevice;",
             at = @At("HEAD"))
     private static void actrt$capturePhysicalDevice(FeatureSet featureSet, VulkanPhysicalDevice physicalDevice,
-                                                    CallbackInfo ci) {
+                                                    CallbackInfoReturnable<VkDevice> cir) {
         if (physicalDevice != null) {
             RtSupport.physicalDeviceAddress = physicalDevice.vkPhysicalDevice().address();
         }
