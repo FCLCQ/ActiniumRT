@@ -13,6 +13,9 @@ layout(binding = 2) uniform accelerationStructureEXT scene; // TLAS：真实模�
 layout(binding = 3) readonly buffer WorldBuf { uint world[]; } wb;
 // 非完整方块形状表：float 小端；前 8 个 float 保留；每项 49 个 float = 盒子数 + 最多 8 个 AABB
 layout(binding = 4) readonly buffer ShapeBuf { float shapeF[]; } sb;
+// 光追辅助表头（实例->槽位、材质表、alpha 掩码）与辅助顶点（u,v,材质号）
+layout(binding = 5) readonly buffer RtHeader { uint hdr[]; } rh;
+layout(binding = 6) readonly buffer RtAux { uint aux[]; } ra;
 
 layout(push_constant) uniform PC {
     ivec4 size;       // xy = 效果分辨率；zw = 主目标分辨率
@@ -36,6 +39,12 @@ const float RAY_MAX = 48.0;
 const int   DDA_STEPS = 96;
 const int   SHAPE_OFFSET = 8;   // 与 VoxelWorld.SHAPE_OFFSET 一致
 const int   SHAPE_STRIDE = 49;  // 1 + 8*6
+// 与 WorldGeometry 中表头/辅助缓冲布局一致
+const int   HDR_MAT_TABLE = 128;
+const int   HDR_MAT_STRIDE = 4;
+const int   HDR_MAT_MASK = 1152;   // 128 + 256*4
+const int   MASK_WORDS = 32;
+const int   AUX_SLOT_WORDS = 49152; // 16384 顶点 * 3 字
 
 vec3 worldFromDepth(ivec2 q, float d, ivec2 mainSize) {
     vec2 uv = (vec2(q) + 0.5) / vec2(mainSize);
@@ -72,12 +81,36 @@ bool hitShape(vec3 startWorld, vec3 dir, vec3 invDir, ivec3 cell, vec3 gridOrigi
     return false;
 }
 
-// 硬件光追阴影：对 TLAS 查一条到太阳的射线，命中任意三角面即遮挡。
+// 硬件光追阴影：TLAS 的几何以"非不透明"构建，每个命中是 candidate。
+// 对 candidate 按材质的 alpha 掩码裁剪：不透明像素才算遮挡，透明像素跳过继续找。
 bool traceShadowRT(vec3 startWorld, vec3 dir, float maxDist) {
     rayQueryEXT rq;
-    rayQueryInitializeEXT(rq, scene, gl_RayFlagsTerminateOnFirstHitEXT, 0xFF,
-                          startWorld, 0.02, dir, maxDist);
-    while (rayQueryProceedEXT(rq)) {}
+    rayQueryInitializeEXT(rq, scene, 0, 0xFF, startWorld, 0.02, dir, maxDist);
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+        int inst = int(rayQueryGetIntersectionInstanceIdEXT(rq, false));
+        int prim = int(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
+        vec2 bc = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+        int slot = int(rh.hdr[inst]);
+        int base = slot * AUX_SLOT_WORDS + prim * 9; // 每个三角形 3 顶点 * 3 字
+        uint mat = ra.aux[base + 2];
+        if (mat == 0u) return true; // 不透明材质，无需纹理测试
+        float w0 = 1.0 - bc.x - bc.y;
+        float u = uintBitsToFloat(ra.aux[base + 0]) * w0
+                + uintBitsToFloat(ra.aux[base + 3]) * bc.x
+                + uintBitsToFloat(ra.aux[base + 6]) * bc.y;
+        float v = uintBitsToFloat(ra.aux[base + 1]) * w0
+                + uintBitsToFloat(ra.aux[base + 4]) * bc.x
+                + uintBitsToFloat(ra.aux[base + 7]) * bc.y;
+        int mw = int(rh.hdr[HDR_MAT_TABLE + int(mat) * HDR_MAT_STRIDE]);
+        int mh = int(rh.hdr[HDR_MAT_TABLE + int(mat) * HDR_MAT_STRIDE + 1]);
+        if (mw <= 0 || mh <= 0) return true;
+        int mx = clamp(int(u * float(mw)), 0, mw - 1);
+        int my = clamp(int(v * float(mh)), 0, mh - 1);
+        uint word = rh.hdr[HDR_MAT_MASK + int(mat) * MASK_WORDS + my];
+        if (((word >> mx) & 1u) != 0u) return true;
+    }
+    // 兼容万一有 opaque 几何被自动提交的情况
     return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
 }
 

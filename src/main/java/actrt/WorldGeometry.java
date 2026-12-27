@@ -7,6 +7,8 @@ import net.minecraft.client.renderer.block.BlockQuadOutput;
 import net.minecraft.client.renderer.block.BlockStateModelSet;
 import net.minecraft.client.renderer.block.ModelBlockRenderer;
 import net.minecraft.client.renderer.block.dispatch.BlockStateModel;
+import net.minecraft.client.renderer.texture.SpriteContents;
+import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.client.resources.model.geometry.BakedQuad;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.Level;
@@ -35,13 +37,15 @@ import java.util.Set;
  * 用游戏自己的区块模型管线（BlockStateModelSet + ModelBlockRenderer.tesselateBlock）把相机附近
  * 16×16×16 方块段重新生成四边形，顶点三角化后上传为顶点缓冲，每段建一个 BLAS；
  * 再用这些 BLAS 建一个 TLAS（每个实例平移到该段的世界坐标）。
- * 这样遮挡形状来自方块的实际渲染模型（台阶、楼梯、栅栏、雪层、植物/冰晶等），
- * 而不是碰撞箱或轮廓箱；着色器用 ray_query 向太阳发射阴影射线查询 TLAS。
+ * 遮挡形状来自方块的实际渲染模型（台阶、楼梯、栅栏、雪层、植物/冰晶等），不是碰撞箱。
+ *
+ * 透明裁剪（alpha cutout）：每个顶点额外存「sprite 局部 UV + 材质号」到辅助缓冲，
+ * 每个材质烘焙最多 32×32 的 1-bit alpha 掩码；BLAS 以非不透明几何构建，
+ * 着色器用 ray_query 逐个 candidate 做 alpha 测试，透明像素不算遮挡。
+ * 这样植物的实际轮廓（纹理镂空）会正确投影，而不是整张四边形。
  *
  * 段窗口 5×5×3（水平 ±2 段 = ±32 格，垂直 ±1 段），窗口跟随相机所在段移动；
- * 已有段缓存复用，只有新进入窗口的段和方块变化影响的段（含边界处相邻段）才重建。
- * 每 tick 最多建 3 个新段/约 8ms，避免一次性卡顿；BLAS/TLAS 的 id 按槽位固定分配，
- * 槽位被回收后再分配给新段时 buildBlas/buildTlas 会替换旧对象，不会泄漏。
+ * 已有段缓存复用，只重建新进入窗口的段和方块变化影响的段（含边界相邻段）。
  */
 public final class WorldGeometry {
     private static final int SEC = 16;
@@ -53,9 +57,30 @@ public final class WorldGeometry {
     private static final int BLAS_BASE = 8000;
     private static final int INST_BUF = 9000;
     private static final int TLAS = 9100;
+    private static final int AUX_HDR_BUF = 7600;
+    private static final int AUX_VERT_BUF = 7601;
     private static final int INST_BYTES = 13 * 4 * MAX_SLOTS;
 
+    // 每段几何/辅助顶点上限；一个段 16^3，正常远低于此（地面段约 1~2k 顶点）
+    private static final int MAX_VERTS = 16384;
+    private static final int AUX_SLOT_WORDS = MAX_VERTS * 3;
+    private static final int AUX_VERT_WORDS = MAX_SLOTS * AUX_SLOT_WORDS;
+    private static final int AUX_VERT_BYTES = AUX_VERT_WORDS * 4;
+
+    // 辅助表头（uint32 字），与 world_effect.comp 保持一致
+    private static final int HDR_INSTANCE_MAP = 0;       // 128 字：TLAS 实例号 -> 段槽位
+    private static final int HDR_MAX_INSTANCES = 128;
+    private static final int HDR_MAT_TABLE = 128;        // 每材质 4 字：[宽, 高, 0, 0]
+    private static final int MAT_MAX = 256;              // 0 = 不裁剪；1..255 有效材质
+    private static final int HDR_MAT_STRIDE = 4;
+    private static final int HDR_MAT_MASK = HDR_MAT_TABLE + MAT_MAX * HDR_MAT_STRIDE; // 1152
+    private static final int MASK_WORDS = 32;            // 每行 1 个字（最多 32 列），最多 32 行
+    private static final int HDR_WORDS = HDR_MAT_MASK + MAT_MAX * MASK_WORDS;         // 9344
+    private static final int HDR_BYTES = HDR_WORDS * 4;
+
     private static final ByteBuffer INST_DATA = ByteBuffer.allocateDirect(INST_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+    private static final int[] HEADER = new int[HDR_WORDS];
+    private static final Map<TextureAtlasSprite, Integer> MATERIALS = new HashMap<>();
     private static final Collector COLLECTOR = new Collector();
     private static final Deque<Integer> FREE_SLOTS = new ArrayDeque<>();
     private static final Map<Key, Integer> ACTIVE = new HashMap<>();
@@ -71,9 +96,12 @@ public final class WorldGeometry {
 
     private static boolean initialized;
     private static boolean instBufReady;
+    private static boolean auxReady;
     private static boolean tlasReady;
     private static boolean tlasDirty;
+    private static boolean headerDirty;
     private static int tlasInstances;
+    private static int matCount;
     private static int lastCsX = Integer.MIN_VALUE, lastCsY, lastCsZ;
     private static Level lastLevel;
     private static BlockStateModelSet lastModelSet;
@@ -105,6 +133,7 @@ public final class WorldGeometry {
                 builtSections = 0;
                 totalVertices = 0;
             }
+            if (!ensureAuxBuffers()) return; // 辅助缓冲不可用：不建 TLAS，自动走体素后备
             Vec3 cam = mc.gameRenderer.mainCamera().position();
             int csx = Math.floorDiv((int) Math.floor(cam.x), SEC);
             int csy = Math.floorDiv((int) Math.floor(cam.y), SEC);
@@ -155,6 +184,9 @@ public final class WorldGeometry {
                 tlasDirty = false;
                 rebuildTlas();
             }
+            if (headerDirty) {
+                if (!uploadHeader()) tlasReady = false;
+            }
         } catch (Throwable t) {
             long now = System.currentTimeMillis();
             if (now - lastWarnMs > 5000) {
@@ -174,10 +206,14 @@ public final class WorldGeometry {
             FREE_SLOTS.add(i);
             SLOT_VALID[i] = false;
         }
+        MATERIALS.clear();
+        java.util.Arrays.fill(HEADER, 0);
+        matCount = 0;
         lastCsX = Integer.MIN_VALUE;
         tlasReady = false;
         tlasDirty = false;
         tlasInstances = 0;
+        headerDirty = true;
     }
 
     private static void updateWindow(int csx, int csy, int csz) {
@@ -193,7 +229,6 @@ public final class WorldGeometry {
                 }
             }
         }
-        // 离开窗口的段：回收槽位（BLAS/顶点缓冲留在 GPU，等槽位复用时替换）
         Iterator<Map.Entry<Key, Integer>> it = ACTIVE.entrySet().iterator();
         while (it.hasNext()) {
             Map.Entry<Key, Integer> e = it.next();
@@ -216,6 +251,47 @@ public final class WorldGeometry {
         }
     }
 
+    private static boolean ensureInstanceBuffer() {
+        if (instBufReady) return true;
+        int rc = NativeBridge.createBuffer(INST_BUF, INST_BYTES);
+        if (rc != 0) {
+            Actrt.LOGGER.warn("[actrt] TLAS 实例缓冲创建失败 rc={}", rc);
+            return false;
+        }
+        instBufReady = true;
+        return true;
+    }
+
+    private static boolean ensureAuxBuffers() {
+        if (auxReady) return true;
+        int rc = NativeBridge.createBuffer(AUX_HDR_BUF, HDR_BYTES);
+        if (rc != 0) {
+            warnThrottled("[actrt] 光追辅助表头缓冲创建失败 rc=" + rc + "，暂时使用体素后备");
+            return false;
+        }
+        rc = NativeBridge.createBuffer(AUX_VERT_BUF, AUX_VERT_BYTES);
+        if (rc != 0) {
+            warnThrottled("[actrt] 光追辅助顶点缓冲创建失败 rc=" + rc + "，暂时使用体素后备");
+            return false;
+        }
+        auxReady = true;
+        headerDirty = true;
+        return true;
+    }
+
+    private static boolean uploadHeader() {
+        if (!auxReady) return false;
+        ByteBuffer hb = ByteBuffer.allocateDirect(HDR_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        hb.asIntBuffer().put(HEADER);
+        int rc = NativeBridge.uploadBuffer(AUX_HDR_BUF, hb, HDR_BYTES);
+        if (rc != 0) {
+            warnThrottled("[actrt] 光追辅助表头上传失败 rc=" + rc);
+            return false;
+        }
+        headerDirty = false;
+        return true;
+    }
+
     private static void rebuildSlot(ClientLevel level, int slot, Key k) {
         long t0 = System.nanoTime();
         COLLECTOR.reset();
@@ -232,7 +308,6 @@ public final class WorldGeometry {
                     BlockStateModel model = lastModelSet.get(st);
                     if (model == null) continue;
                     try {
-                        // 与区块烘焙同一套管线；x/y/z 是段内局部坐标，顶点都落在 [0,16] 内
                         renderer.tesselateBlock(COLLECTOR, x, y, z, level, pos, st, model, st.getSeed(pos));
                     } catch (Throwable t) {
                         if (errors++ == 0) {
@@ -242,43 +317,43 @@ public final class WorldGeometry {
                 }
             }
         }
-        int floats = COLLECTOR.size;
-        int vertexCount = floats / 3;
+        int vertexCount = COLLECTOR.vcount;
         if (vertexCount < 3) {
             SLOT_VALID[slot] = false;
             SLOT_VERTICES[slot] = 0;
             return;
         }
+        int floats = vertexCount * 3;
         ByteBuffer bb = ByteBuffer.allocateDirect(floats * 4).order(ByteOrder.LITTLE_ENDIAN);
-        bb.asFloatBuffer().put(COLLECTOR.data, 0, floats);
+        bb.asFloatBuffer().put(COLLECTOR.pos, 0, floats);
         int vbuf = VBUF_BASE + slot;
         int blas = BLAS_BASE + slot;
+        // opaque=false：所有几何都作为 candidate 交给着色器，以便按纹理 alpha 做裁剪
         int rc = NativeBridge.createBuffer(vbuf, floats * 4);
         if (rc == 0) rc = NativeBridge.uploadBuffer(vbuf, bb, floats * 4);
-        if (rc == 0) rc = NativeBridge.buildBlas(blas, vbuf, vertexCount);
+        if (rc == 0) rc = NativeBridge.buildBlas(blas, vbuf, vertexCount, false);
+        if (rc == 0) {
+            int auxWords = vertexCount * 3;
+            ByteBuffer ab = ByteBuffer.allocateDirect(auxWords * 4).order(ByteOrder.LITTLE_ENDIAN);
+            ab.asIntBuffer().put(COLLECTOR.aux, 0, auxWords);
+            rc = NativeBridge.uploadBufferRange(AUX_VERT_BUF, ab,
+                    slot * AUX_SLOT_WORDS * 4, auxWords * 4);
+        }
         if (rc != 0) {
             SLOT_VALID[slot] = false;
             SLOT_VERTICES[slot] = 0;
-            Actrt.LOGGER.warn("[actrt] 世界几何 BLAS 构建失败 段=({},{},{}) rc={}", k.x, k.y, k.z, rc);
+            Actrt.LOGGER.warn("[actrt] 世界几何构建失败 段=({},{},{}) rc={}", k.x, k.y, k.z, rc);
             return;
         }
         SLOT_VALID[slot] = true;
         SLOT_VERTICES[slot] = vertexCount;
         builtSections++;
         totalVertices += vertexCount;
+        if (COLLECTOR.truncated) {
+            Actrt.LOGGER.warn("[actrt] 世界几何段 ({},{},{}) 超过 {} 顶点，已截断", k.x, k.y, k.z, MAX_VERTS);
+        }
         Actrt.LOGGER.info("[actrt] 世界几何 段=({},{},{}) 顶点={} 耗时={}ms",
                 k.x, k.y, k.z, vertexCount, (System.nanoTime() - t0) / 1_000_000L);
-    }
-
-    private static boolean ensureInstanceBuffer() {
-        if (instBufReady) return true;
-        int rc = NativeBridge.createBuffer(INST_BUF, INST_BYTES);
-        if (rc != 0) {
-            Actrt.LOGGER.warn("[actrt] TLAS 实例缓冲创建失败 rc={}", rc);
-            return false;
-        }
-        instBufReady = true;
-        return true;
     }
 
     private static void rebuildTlas() {
@@ -286,7 +361,6 @@ public final class WorldGeometry {
         for (int slot = 0; slot < MAX_SLOTS; slot++) {
             if (!SLOT_VALID[slot]) continue;
             int off = count * 13;
-            // 实例布局：[blasId(float), 3x4 行主序变换矩阵]，平移在每行最后一列
             INST_DATA.putFloat(off, (float) (BLAS_BASE + slot));
             int bx = SLOT_SX[slot] * SEC, by = SLOT_SY[slot] * SEC, bz = SLOT_SZ[slot] * SEC;
             INST_DATA.putFloat(off + 1, 1f); INST_DATA.putFloat(off + 2, 0f);
@@ -295,8 +369,10 @@ public final class WorldGeometry {
             INST_DATA.putFloat(off + 7, 0f); INST_DATA.putFloat(off + 8, by);
             INST_DATA.putFloat(off + 9, 0f); INST_DATA.putFloat(off + 10, 0f);
             INST_DATA.putFloat(off + 11, 1f); INST_DATA.putFloat(off + 12, bz);
+            HEADER[HDR_INSTANCE_MAP + count] = slot;
             count++;
         }
+        headerDirty = true;
         if (count == 0) {
             tlasReady = false;
             tlasInstances = 0;
@@ -308,11 +384,7 @@ public final class WorldGeometry {
         if (rc == 0) rc = NativeBridge.buildTlas(TLAS, INST_BUF, count);
         if (rc != 0) {
             tlasReady = false;
-            long now = System.currentTimeMillis();
-            if (now - lastWarnMs > 5000) {
-                lastWarnMs = now;
-                Actrt.LOGGER.warn("[actrt] TLAS 构建失败 rc={} 实例={}", rc, count);
-            }
+            warnThrottled("[actrt] TLAS 构建失败 rc=" + rc + " 实例=" + count);
             return;
         }
         boolean changed = count != tlasInstances;
@@ -349,8 +421,61 @@ public final class WorldGeometry {
         if (ACTIVE.containsKey(k)) DIRTY.add(k);
     }
 
+    private static void warnThrottled(String msg) {
+        long now = System.currentTimeMillis();
+        if (now - lastWarnMs > 5000) {
+            lastWarnMs = now;
+            Actrt.LOGGER.warn(msg);
+        }
+    }
+
+    /**
+     * 返回 sprite 的材质号：0 = 完全不透明（不做 alpha 测试）；-1 = 完全透明（整个四边形跳过）；
+     * >0 = 裁剪材质，掩码已写入表头。
+     */
+    private static int materialFor(TextureAtlasSprite sprite) {
+        Integer cached = MATERIALS.get(sprite);
+        if (cached != null) return cached;
+        SpriteContents contents = sprite.contents();
+        if (contents == null) { MATERIALS.put(sprite, 0); return 0; }
+        int sw = contents.width(), sh = contents.height();
+        if (sw <= 0 || sh <= 0) { MATERIALS.put(sprite, 0); return 0; }
+        int mw = Math.min(32, sw), mh = Math.min(32, sh);
+        int[] rows = new int[mh];
+        boolean anyTransparent = false, anyOpaque = false;
+        for (int my = 0; my < mh; my++) {
+            int sy = (int) ((long) my * sh / mh);
+            int row = 0;
+            for (int mx = 0; mx < mw; mx++) {
+                int sx = (int) ((long) mx * sw / mw);
+                boolean transparent = contents.isTransparent(0, sx, sy);
+                if (transparent) anyTransparent = true;
+                else { row |= 1 << mx; anyOpaque = true; }
+            }
+            rows[my] = row;
+        }
+        if (!anyTransparent) { MATERIALS.put(sprite, 0); return 0; }
+        if (!anyOpaque) { MATERIALS.put(sprite, -1); return -1; }
+        if (matCount >= MAT_MAX - 1) {
+            MATERIALS.put(sprite, 0);
+            warnThrottled("[actrt] 裁剪材质超过 " + (MAT_MAX - 1) + " 个，后续材质不做 alpha 裁剪");
+            return 0;
+        }
+        int mat = ++matCount;
+        MATERIALS.put(sprite, mat);
+        int base = HDR_MAT_TABLE + mat * HDR_MAT_STRIDE;
+        HEADER[base] = mw;
+        HEADER[base + 1] = mh;
+        int maskBase = HDR_MAT_MASK + mat * MASK_WORDS;
+        for (int y = 0; y < mh; y++) HEADER[maskBase + y] = rows[y];
+        headerDirty = true;
+        return mat;
+    }
+
     public static boolean tlasReady() { return tlasReady; }
     public static int tlasId() { return TLAS; }
+    public static int auxHeaderBufferId() { return auxReady ? AUX_HDR_BUF : 0; }
+    public static int auxVertexBufferId() { return auxReady ? AUX_VERT_BUF : 0; }
     public static int activeSections() { return ACTIVE.size(); }
 
     private static final class Key {
@@ -364,25 +489,66 @@ public final class WorldGeometry {
         @Override public int hashCode() { return (x * 31 + y) * 31 + z; }
     }
 
-    /** 收集 ModelBlockRenderer 输出的四边形顶点（每个四边形拆成两个三角形、6 个顶点）。 */
+    /**
+     * 收集 ModelBlockRenderer 输出的四边形：位置（每个四边形拆两个三角形、6 个顶点），
+     * 同时收集每个顶点的 sprite 局部 UV 与材质号，供着色器做 alpha 裁剪。
+     */
     private static final class Collector implements BlockQuadOutput {
-        float[] data = new float[16384];
-        int size;
-        void reset() { size = 0; }
-        private void ensure(int add) {
-            if (size + add > data.length) data = java.util.Arrays.copyOf(data, Math.max(data.length * 2, size + add));
+        final float[] pos = new float[MAX_VERTS * 3];
+        final int[] aux = new int[MAX_VERTS * 3];
+        int vcount;
+        boolean truncated;
+
+        void reset() { vcount = 0; truncated = false; }
+
+        private void emit(float x, float y, float z, Vector3fc p, float u, float v, int mat) {
+            int pi = vcount * 3;
+            pos[pi] = x + p.x();
+            pos[pi + 1] = y + p.y();
+            pos[pi + 2] = z + p.z();
+            aux[pi] = Float.floatToIntBits(u);
+            aux[pi + 1] = Float.floatToIntBits(v);
+            aux[pi + 2] = mat;
+            vcount++;
         }
-        private void vertex(float x, float y, float z, Vector3fc p) {
-            ensure(3);
-            data[size++] = x + p.x();
-            data[size++] = y + p.y();
-            data[size++] = z + p.z();
-        }
+
         @Override
         public void put(float x, float y, float z, BakedQuad quad, QuadInstance instance) {
+            if (vcount + 6 > MAX_VERTS) { truncated = true; return; }
+            TextureAtlasSprite sprite = quad.materialInfo().sprite();
+            int mat = sprite == null ? 0 : materialFor(sprite);
+            if (mat < 0) return; // 整张纹理透明，不参与投影
+            float u0 = 0f, v0 = 0f, uw = 1f, vh = 1f;
+            if (mat > 0) {
+                u0 = sprite.getU0(); v0 = sprite.getV0();
+                float u1 = sprite.getU1(), v1 = sprite.getV1();
+                uw = u1 - u0; vh = v1 - v0;
+                if (uw == 0f) uw = 1f;
+                if (vh == 0f) vh = 1f;
+            }
             Vector3fc p0 = quad.position0(), p1 = quad.position1(), p2 = quad.position2(), p3 = quad.position3();
-            vertex(x, y, z, p0); vertex(x, y, z, p1); vertex(x, y, z, p2);
-            vertex(x, y, z, p0); vertex(x, y, z, p2); vertex(x, y, z, p3);
+            long q0 = quad.packedUV(0), q1 = quad.packedUV(1), q2 = quad.packedUV(2), q3 = quad.packedUV(3);
+            // 顶点顺序与三角形索引一致：0,1,2, 0,2,3
+            emitQuadVertex(x, y, z, p0, q0, mat, u0, v0, uw, vh);
+            emitQuadVertex(x, y, z, p1, q1, mat, u0, v0, uw, vh);
+            emitQuadVertex(x, y, z, p2, q2, mat, u0, v0, uw, vh);
+            emitQuadVertex(x, y, z, p0, q0, mat, u0, v0, uw, vh);
+            emitQuadVertex(x, y, z, p2, q2, mat, u0, v0, uw, vh);
+            emitQuadVertex(x, y, z, p3, q3, mat, u0, v0, uw, vh);
+        }
+
+        private void emitQuadVertex(float x, float y, float z, Vector3fc p, long packedUV,
+                                    int mat, float u0, float v0, float uw, float vh) {
+            float u = 0f, v = 0f;
+            if (mat > 0) {
+                float au = Float.intBitsToFloat((int) packedUV);
+                float av = Float.intBitsToFloat((int) (packedUV >>> 32));
+                u = (au - u0) / uw;
+                v = (av - v0) / vh;
+                if (u < 0f) u = 0f; else if (u > 1f) u = 1f;
+                if (v < 0f) v = 0f; else if (v > 1f) v = 1f;
+            }
+            emit(x, y, z, p, u, v, mat);
         }
     }
 }

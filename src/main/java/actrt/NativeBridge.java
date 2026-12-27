@@ -69,6 +69,7 @@ public final class NativeBridge {
     public static native int createBuffer(int id, int size);
 
     /** 把字节写入指定缓冲，超出容量的部分忽略。 */
+    public static native int uploadBufferRange(int id, ByteBuffer data, int offset, int size);
     public static native int uploadBuffer(int id, ByteBuffer data, int size);
 
     /** 把缓冲绑到 binding 0 的槽位 0..3；id 传 0 恢复默认。 */
@@ -81,7 +82,7 @@ public final class NativeBridge {
     public static native int hasRayQuery();
 
     /** 用缓冲资源里的三角形汤构建底层加速结构；vertexCount 需为 3 的倍数。 */
-    public static native int buildBlas(int id, int vertexBufferId, int vertexCount);
+    public static native int buildBlas(int id, int vertexBufferId, int vertexCount, boolean opaque);
 
     /**
      * 构建顶层加速结构（TLAS）。

@@ -33,7 +33,7 @@ public final class Probe {
             ByteBuffer qb = quad();
             int rc = NativeBridge.createBuffer(BUF_QUAD, qb.capacity());
             rc |= NativeBridge.uploadBuffer(BUF_QUAD, qb, qb.capacity());
-            rc |= NativeBridge.buildBlas(BLAS, BUF_QUAD, 6);
+            rc |= NativeBridge.buildBlas(BLAS, BUF_QUAD, 6, true);
             if (rc != 0) return "BLAS 失败 rc=" + rc;
 
             ByteBuffer inst = ByteBuffer.allocateDirect(13 * 4).order(ByteOrder.nativeOrder());

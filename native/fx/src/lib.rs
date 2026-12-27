@@ -25,6 +25,8 @@ fn log(msg: &str) {
 
 /// 描述符数组的槽位数：binding 0（存储缓冲）与 binding 1（采样纹理）各 4 个。
 const SLOTS: u32 = 4;
+/// bindBuffer 槽位数：0..3 给 binding 0 数组和 binding 3/4 用，额外 2 个（4/5）给光追辅助缓冲。
+const BIND_SLOTS: usize = SLOTS as usize + 2;
 
 /// 由 Java 侧设置的校验开关（0/1）；与 ACTRT_VALIDATION 环境变量取或。
 /// 自定义 Vulkan ICD（例如 Turnip）：在 dlopen 之前写入 VK_ICD_FILENAMES。
@@ -172,7 +174,7 @@ struct Gpu {
     /// 当前绑到 binding 1 的纹理 id（0 表示场景色）。
     bound_tex: u32,
     /// 4 个缓冲槽与 4 个纹理槽当前绑定的资源 id（0 表示默认）。
-    bound_buffers: [u32; SLOTS as usize],
+    bound_buffers: [u32; BIND_SLOTS],
     bound_textures: [u32; SLOTS as usize],
     /// 通用存储缓冲：id -> (buffer, memory, size)。给通道传入任意数据。
     resources: std::collections::HashMap<u32, (vk::Buffer, vk::DeviceMemory, u64)>,
@@ -261,12 +263,20 @@ impl Gpu {
             vk::DescriptorSetLayoutBinding::default().binding(4)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            // binding 5：光追辅助表头（实例→槽位映射、材质表、alpha 掩码）
+            vk::DescriptorSetLayoutBinding::default().binding(5)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            // binding 6：光追辅助顶点数据（每个顶点 u,v,材质号）
+            vk::DescriptorSetLayoutBinding::default().binding(6)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
         ];
         let layout = device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding), None)
             .map_err(|e| format!("dsl: {:?}", e))?;
         let sizes = [
             vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(SLOTS + 2),
+                .descriptor_count(SLOTS + 4),
             vk::DescriptorPoolSize::default().ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(SLOTS),
             vk::DescriptorPoolSize::default().ty(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR).descriptor_count(1),
@@ -414,7 +424,7 @@ impl Gpu {
                  accels: std::collections::HashMap::new(), accel_top: std::collections::HashMap::new(),
                  bound_accel: 0,
                  textures: std::collections::HashMap::new(), bound_tex: 0,
-                 bound_buffers: [0; SLOTS as usize], bound_textures: [0; SLOTS as usize],
+                 bound_buffers: [0; BIND_SLOTS], bound_textures: [0; SLOTS as usize],
                  resources: std::collections::HashMap::new(),
                  debug_messenger, validation_on,
                  as_loader, ray_query: has_rq,
@@ -793,6 +803,32 @@ impl Gpu {
             .dst_set(self.desc_set).dst_binding(4)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .buffer_info(&b4_info));
+
+        // binding 5/6：光追辅助表头与辅助顶点（bindBuffer 槽位 4/5）。
+        let (b5, range5) = match self.bound_buffers[4] {
+            id if id != 0 => match self.resources.get(&id) {
+                Some((b, _, size)) => (*b, *size),
+                None => (self.dummy_depth, 4),
+            },
+            _ => (self.dummy_depth, 4),
+        };
+        let b5_info = [vk::DescriptorBufferInfo::default().buffer(b5).range(range5)];
+        writes.push(vk::WriteDescriptorSet::default()
+            .dst_set(self.desc_set).dst_binding(5)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&b5_info));
+        let (b6, range6) = match self.bound_buffers[5] {
+            id if id != 0 => match self.resources.get(&id) {
+                Some((b, _, size)) => (*b, *size),
+                None => (self.dummy_depth, 4),
+            },
+            _ => (self.dummy_depth, 4),
+        };
+        let b6_info = [vk::DescriptorBufferInfo::default().buffer(b6).range(range6)];
+        writes.push(vk::WriteDescriptorSet::default()
+            .dst_set(self.desc_set).dst_binding(6)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&b6_info));
 
         // binding 2：加速结构。之前这里漏写了——描述符未写入时着色器拿到的是空结构，
         // ray_query 因此永远不命中，且不会报错。
@@ -1869,6 +1905,53 @@ pub extern "system" fn Java_actrt_NativeBridge_uploadBuffer(
     }
 }
 
+/// 把字节写进指定资源的指定偏移（用于增量更新光追辅助顶点缓冲）。返回 0 成功。
+#[no_mangle]
+pub extern "system" fn Java_actrt_NativeBridge_uploadBufferRange(
+    env: *mut c_void, _this: *mut c_void, id: i32, data_obj: *mut c_void,
+    offset: i32, size: i32,
+) -> i32 {
+    if id <= 0 || size <= 0 || offset < 0 || data_obj.is_null() { return 2; }
+    let ptr = unsafe { direct_addr(env, data_obj) };
+    if ptr.is_null() { return 3; }
+    let mut g = GPU.lock().unwrap();
+    match g.0.as_mut() {
+        Some(gpu) => unsafe {
+            let (dst_buf, cap) = match gpu.resources.get(&(id as u32)) {
+                Some((b, _, cap)) => (*b, *cap),
+                None => return 6,
+            };
+            if (offset as u64) + (size as u64) > cap { return 8; }
+            let n = size as u64;
+            let (sb, sm) = match gpu.buffer(n,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT) {
+                Ok(v) => v, Err(_) => return 4,
+            };
+            match gpu.device.map_memory(sm, 0, n, vk::MemoryMapFlags::empty()) {
+                Ok(dst) => {
+                    std::ptr::copy_nonoverlapping(ptr as *const u8, dst as *mut u8, n as usize);
+                    gpu.device.unmap_memory(sm);
+                }
+                Err(_) => {
+                    gpu.device.destroy_buffer(sb, None);
+                    gpu.device.free_memory(sm, None);
+                    return 4;
+                }
+            }
+            let rc = gpu.submit_now(|cb| {
+                gpu.device.cmd_copy_buffer(cb, sb, dst_buf,
+                    &[vk::BufferCopy::default().src_offset(0).dst_offset(offset as u64).size(n)]);
+            });
+            gpu.device.destroy_buffer(sb, None);
+            gpu.device.free_memory(sm, None);
+            if rc.is_err() { return 4; }
+            0
+        },
+        None => 5,
+    }
+}
+
 /// 把资源绑到通道的存储缓冲槽：slot 0 对应 binding 0，slot 1 对应 binding 3。
 /// id 传 0 表示恢复默认缓冲。返回 0 表示成功。
 #[no_mangle]
@@ -1879,7 +1962,7 @@ pub extern "system" fn Java_actrt_NativeBridge_bindBuffer(
     match g.0.as_mut() {
         Some(gpu) => {
             if id != 0 && !gpu.resources.contains_key(&(id as u32)) { return 6; }
-            if slot < 0 || slot as u32 >= SLOTS { return 2; }
+            if slot < 0 || (slot as usize) >= BIND_SLOTS { return 2; }
             gpu.bound_buffers[slot as usize] = id.max(0) as u32;
             // 立即重写描述符：输出尺寸沿用当前容量
             if gpu.cap == 0 { return 0; }
@@ -2071,6 +2154,7 @@ pub extern "system" fn Java_actrt_NativeBridge_bindTexture(
 #[no_mangle]
 pub extern "system" fn Java_actrt_NativeBridge_buildBlas(
     _env: *mut c_void, _this: *mut c_void, id: i32, vertex_id: i32, vertex_count: i32,
+    opaque: u8,
 ) -> i32 {
     if id <= 0 || vertex_id <= 0 || vertex_count < 3 { return 2; }
     let mut g = GPU.lock().unwrap();
@@ -2119,9 +2203,12 @@ pub extern "system" fn Java_actrt_NativeBridge_buildBlas(
                 .max_vertex(vertex_count as u32 - 1)
                 .index_type(vk::IndexType::UINT32)
                 .index_data(vk::DeviceOrHostAddressConstKHR { device_address: iaddr });
+            // opaque=0 时标记为非不透明几何：ray_query 会把命中作为 candidate 交给着色器，
+            // 这样可以对树叶/植物等按纹理 alpha 做裁剪（WorldGeometry 用 false）。
+            let geom_flags = if opaque != 0 { vk::GeometryFlagsKHR::OPAQUE } else { vk::GeometryFlagsKHR::empty() };
             let geom = vk::AccelerationStructureGeometryKHR::default()
                 .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
-                .flags(vk::GeometryFlagsKHR::OPAQUE)
+                .flags(geom_flags)
                 .geometry(vk::AccelerationStructureGeometryDataKHR { triangles: tri });
             let geoms = [geom];
             let build = vk::AccelerationStructureBuildGeometryInfoKHR::default()

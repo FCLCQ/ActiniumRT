@@ -20,6 +20,8 @@ import java.nio.ByteBuffer;
  */
 public final class EffectRunner {
     private static final File OFF_FILE = new File("/storage/emulated/0/FCL/.minecraft/actrt-effect-off");
+    // 调试开关：存在此文件时强制不绑定 TLAS，让着色器回退到体素/形状表 DDA 阴影
+    private static final File RT_OFF_FILE = new File("/storage/emulated/0/FCL/.minecraft/actrt-rt-off");
     private static final int PASS_WORLD_EFFECT = 4;
     private static final double SCALE = 0.5;
     // 与探针保持 64x36：避免每帧在 1x1 与 64x36 之间重建场景上传纹理。
@@ -63,7 +65,9 @@ public final class EffectRunner {
             NativeBridge.bindExternalTexture(1, depthView.vkImageView(), depthTex.vkImage(), 1);
             NativeBridge.bindBuffer(1, VoxelWorld.bufferId());
             NativeBridge.bindBuffer(2, VoxelWorld.shapeBufferId());
-            int accelId = WorldGeometry.tlasReady() ? WorldGeometry.tlasId() : 0;
+            NativeBridge.bindBuffer(4, WorldGeometry.auxHeaderBufferId());
+            NativeBridge.bindBuffer(5, WorldGeometry.auxVertexBufferId());
+            int accelId = (WorldGeometry.tlasReady() && !RT_OFF_FILE.exists()) ? WorldGeometry.tlasId() : 0;
             NativeBridge.bindAccel(accelId);
             int b = NativeBridge.beginFrame(DUMMY_W, DUMMY_H, DUMMY_SCENE, null, 0, 0);
             if (b != 0) throw new IllegalStateException("beginFrame rc=" + b);
@@ -75,7 +79,9 @@ public final class EffectRunner {
             if (e != 0) throw new IllegalStateException("endFrameCompose rc=" + e);
             if (!loggedOn) {
                 loggedOn = true;
-                Actrt.LOGGER.info("[actrt] 世界效果合成已启用 效果={}x{} 主目标={}x{}", ew, eh, mainW, mainH);
+                Actrt.LOGGER.info("[actrt] 世界效果合成已启用 效果={}x{} 主目标={}x{} 阴影路径={}",
+                        ew, eh, mainW, mainH,
+                        (WorldGeometry.tlasReady() && !RT_OFF_FILE.exists()) ? "硬件光追(TLAS)" : "体素DDA后备");
             }
             failCount = 0;
         } catch (Throwable t) {
@@ -98,6 +104,8 @@ public final class EffectRunner {
                 NativeBridge.bindExternalTexture(1, 0, 0, 1);
                 NativeBridge.bindBuffer(1, 0);
                 NativeBridge.bindBuffer(2, 0);
+                NativeBridge.bindBuffer(4, 0);
+                NativeBridge.bindBuffer(5, 0);
                 NativeBridge.bindAccel(0);
             } catch (Throwable ignored) {}
         }
