@@ -120,7 +120,7 @@ public final class CommandHandler extends CommandBase {
              .append('/').append(NativeBridge.uploadTexture(9102, tex, 2 * 2 * 4))
              .append('/').append(NativeBridge.bindTexture(1, 9102));
             if (NativeBridge.hasAccel() == 1) {
-                t.append(" blas=").append(NativeBridge.buildBlas(9201, 9001, 3));
+                t.append(" blas=").append(NativeBridge.buildBlas(9201, 9001, 3, 1));
                 ByteBuffer inst = ByteBuffer.allocateDirect(13 * 4).order(ByteOrder.nativeOrder());
                 inst.putFloat(0, 9201);
                 float[] ident = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};

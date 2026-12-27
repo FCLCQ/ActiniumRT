@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: [main, 1.12.2-Outlands]
   pull_request:
   workflow_dispatch:
 
@@ -56,11 +56,13 @@ jobs:
   mod-build:
     name: 构建模组 jar
     runs-on: ubuntu-latest
-    # native-build 会把新库回写到仓库，因此这里直接用提交里的库构建 jar：
-    # 本次运行的原生库在下一个提交里生效，避免两个 job 抢同一份工作区。
-    needs: native-check
+    # 先等 native-build 把本次的新库回写到分支，再按分支最新提交构建 jar，
+    # 这样 Java 侧新增的 JNI 声明在本次运行里就能通过 checkJniBoundary。
+    needs: [native-check, native-build]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
       - name: JDK 8（MC 1.12.2 的编译工具链）
         id: jdk8
         uses: actions/setup-java@v4

@@ -71,7 +71,7 @@ public final class RtShadow {
             int c1 = NativeBridge.createBuffer(BUF_CUBE, cbuf.capacity());
             int c2 = NativeBridge.uploadBuffer(BUF_CUBE, cbuf, cbuf.capacity());
             int vtx = cbuf.capacity() / 12;
-            int c3 = NativeBridge.buildBlas(BLAS, BUF_CUBE, vtx);
+            int c3 = NativeBridge.buildBlas(BLAS, BUF_CUBE, vtx, 1);
             if (c1 != 0 || c2 != 0 || c3 != 0) {
                 return r.append("BLAS 步骤失败 创建=").append(c1).append(" 上传=").append(c2)
                         .append(" 构建=").append(c3).append(" 顶点数=").append(vtx).toString();

@@ -5,7 +5,7 @@
       "name": "${name}",
       "version": "${version}",
       "mcversion": "${mcversion}",
-      "description": "Minecraft 1.12.2 的 Vulkan compute 效果框架：设备与加速结构管理、多通道后处理、资源上传与自检。效果实现建立在其之上。",
+      "description": "Minecraft 1.12.2 (Outlands) 的硬件光线追踪太阳阴影：真实方块模型 BLAS/TLAS、ray_query 遮挡与纹理 alpha 裁剪；含 Vulkan compute 效果框架与自检。",
       "authorList": [
         "ActiniumRT contributors"
       ],

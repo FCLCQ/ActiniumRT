@@ -81,7 +81,28 @@ public final class NativeBridge {
     public static native int hasRayQuery();
 
     /** 用缓冲资源里的三角形汤构建底层加速结构；vertexCount 需为 3 的倍数。 */
-    public static native int buildBlas(int id, int vertexBufferId, int vertexCount);
+    /**
+     * 构建底层的 BLAS。
+     *
+     * @param opaque 1 = 几何标记为不透明（硬件直接提交最近命中）；0 = 非不透明，
+     *               命中作为 candidate 交给着色器按纹理 alpha 裁剪（用来给树叶/植物/冰晶做镂空）。
+     */
+    public static native int buildBlas(int id, int vertexBufferId, int vertexCount, int opaque);
+
+    /** 把一个暂时不用的 BLAS 移入延迟销毁队列（新 TLAS 构建成功后再 flush）。 */
+    public static native int retireAccel(int id);
+
+    /** 释放不再使用的缓冲（不能是仍绑在槽位里的缓冲；原生会等待 GPU 空闲）。 */
+    public static native int releaseBuffer(int id);
+
+    /** 设置阴影相机：22 个 float = invViewProj(16，列主序) + 相机位置(3) + 太阳方向(3)。 */
+    public static native int setEffectCamera(ByteBuffer data);
+
+    /** 延迟销毁旧 BLAS（内部等待 GPU 空闲；新 TLAS 构建成功后调用）。 */
+    public static native int flushRetired();
+
+    /** 带偏移上传：把 data 的 size 字节写到缓冲 offset 处（段几何写入共享 aux 缓冲）。 */
+    public static native int uploadBufferRange(int id, int offset, ByteBuffer data, int size);
 
     /**
      * 构建顶层加速结构（TLAS）。

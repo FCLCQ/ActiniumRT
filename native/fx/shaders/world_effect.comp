@@ -1,0 +1,127 @@
+#version 460 core
+// 1.12.2 阴影遮罩：用场景深度重建世界坐标 + 法线，再向太阳发射硬件光追阴影射线。
+// 输出乘法阴影系数（RGB 相同，1.0 = 不变），Java 用 GL 乘法混合叠到主画面。
+// 遮挡只走 binding 2 的 TLAS（真实方块模型 BLAS/TLAS）；着色器里没有软件求交回退。
+#extension GL_EXT_ray_query : require
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// 槽 0 = 输出缓冲（vec4/像素，按 uint 位写）；槽 4 = 光追表头；槽 5 = 辅助顶点（u,v,材质号）。
+layout(binding = 0, std430) buffer Slots { uint w[]; } slots[6];
+layout(binding = 2) uniform accelerationStructureEXT scene;
+layout(binding = 3) readonly buffer DepthBuf { float depth[]; } db;
+
+layout(push_constant) uniform PC {
+    ivec4 size;       // xy = 输出分辨率（= 深度捕获分辨率，原点左下）
+    float time;
+    int depthValid;   // 0 表示本帧没有深度，整幅不压暗
+    int depthW;
+    int depthH;
+    vec4 sunDir;      // xyz = 指向太阳的世界方向
+    mat4 invViewProj; // 世界坐标 = invViewProj * (ndc, 1)，标准 OpenGL 深度 [0,1]
+    vec4 camPos;      // xyz = 相机世界坐标
+} pc;
+
+const float SKY_DEPTH = 0.99999;
+const float CAM_MAX_DIST = 64.0;
+const float SHADOW_FADE_START = 40.0;
+const float SHADOW_FADE_END = 64.0;
+const float SHADOW_FACTOR = 0.55;
+const float RAY_MAX = 48.0;
+// 与 RtWorld112 的表头/辅助缓冲布局一致：每顶点 3 字 (u,v,材质号)，每槽 16384 顶点。
+const int HDR_MAT_TABLE = 128;
+const int HDR_MAT_STRIDE = 4;
+const int HDR_MAT_MASK = 1152;
+const int MASK_WORDS = 32;
+const int AUX_SLOT_WORDS = 49152;
+
+bool triangleAlphaOpaque(int inst, int prim, vec2 bc) {
+    int slot = int(slots[4].w[inst]);
+    int base = slot * AUX_SLOT_WORDS + prim * 9; // 3 顶点 * 3 字
+    uint mat = slots[5].w[base + 2];
+    if (mat == 0u) return true;
+    float w0 = 1.0 - bc.x - bc.y;
+    float u = uintBitsToFloat(slots[5].w[base + 0]) * w0
+            + uintBitsToFloat(slots[5].w[base + 3]) * bc.x
+            + uintBitsToFloat(slots[5].w[base + 6]) * bc.y;
+    float v = uintBitsToFloat(slots[5].w[base + 1]) * w0
+            + uintBitsToFloat(slots[5].w[base + 4]) * bc.x
+            + uintBitsToFloat(slots[5].w[base + 7]) * bc.y;
+    int mw = int(slots[4].w[HDR_MAT_TABLE + int(mat) * HDR_MAT_STRIDE]);
+    int mh = int(slots[4].w[HDR_MAT_TABLE + int(mat) * HDR_MAT_STRIDE + 1]);
+    if (mw <= 0 || mh <= 0) return true;
+    int mx = clamp(int(u * float(mw)), 0, mw - 1);
+    int my = clamp(int(v * float(mh)), 0, mh - 1);
+    uint word = slots[4].w[HDR_MAT_MASK + int(mat) * MASK_WORDS + my];
+    return ((word >> mx) & 1u) != 0u;
+}
+
+bool traceShadowRT(vec3 startWorld, vec3 dir, float maxDist) {
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, scene, 0, 0xFF, startWorld, 0.02, dir, maxDist);
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+        int inst = int(rayQueryGetIntersectionInstanceIdEXT(rq, false));
+        int prim = int(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
+        vec2 bc = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+        if (triangleAlphaOpaque(inst, prim, bc)) return true;
+    }
+    return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+float depthAt(ivec2 q, ivec2 sz) {
+    q = clamp(q, ivec2(0), sz - ivec2(1));
+    return db.depth[q.y * sz.x + q.x];
+}
+
+vec3 worldAt(ivec2 q, ivec2 sz) {
+    q = clamp(q, ivec2(0), sz - ivec2(1));
+    vec2 uv = (vec2(q) + 0.5) / vec2(sz);
+    float d = db.depth[q.y * sz.x + q.x];
+    vec3 ndc = vec3(uv * 2.0 - 1.0, d * 2.0 - 1.0);
+    vec4 wp = pc.invViewProj * vec4(ndc, 1.0);
+    return wp.xyz / wp.w;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = pc.size.xy;
+    if (p.x >= sz.x || p.y >= sz.y) return;
+    int oi = (p.y * sz.x + p.x) * 4;
+    float factor = 1.0;
+    if (pc.depthValid != 0) {
+        float d = depthAt(p, sz);
+        if (d < SKY_DEPTH) {
+            vec2 uv = (vec2(p) + 0.5) / vec2(sz);
+            vec3 ndc = vec3(uv * 2.0 - 1.0, d * 2.0 - 1.0);
+            vec4 wp = pc.invViewProj * vec4(ndc, 1.0);
+            vec3 pC = wp.xyz / wp.w;
+            vec3 toCam = pc.camPos.xyz - pC;
+            float camDist = length(toCam);
+            if (camDist <= CAM_MAX_DIST) {
+                vec3 posR = worldAt(p + ivec2(1, 0), sz);
+                vec3 posL = worldAt(p - ivec2(1, 0), sz);
+                vec3 posD = worldAt(p + ivec2(0, 1), sz);
+                vec3 posU = worldAt(p - ivec2(0, 1), sz);
+                vec3 dx = (distance(posR, pC) < distance(pC, posL)) ? (posR - pC) : (pC - posL);
+                vec3 dy = (distance(posD, pC) < distance(pC, posU)) ? (posD - pC) : (pC - posU);
+                vec3 n = cross(dx, dy);
+                float nl = length(n);
+                n = nl > 1e-12 ? n / nl : normalize(toCam);
+                if (dot(n, toCam) < 0.0) n = -n;
+                vec3 sun = normalize(pc.sunDir.xyz);
+                if (sun.y > 0.02) {
+                    bool blocked = traceShadowRT(pC + n * 0.03, sun, RAY_MAX);
+                    if (blocked) {
+                        float fade = 1.0 - smoothstep(SHADOW_FADE_START, SHADOW_FADE_END, camDist);
+                        factor = mix(1.0, SHADOW_FACTOR, fade);
+                    }
+                }
+            }
+        }
+    }
+    uint bits = floatBitsToUint(factor);
+    slots[0].w[oi] = bits;
+    slots[0].w[oi + 1] = bits;
+    slots[0].w[oi + 2] = bits;
+    slots[0].w[oi + 3] = floatBitsToUint(1.0);
+}

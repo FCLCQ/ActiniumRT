@@ -9,10 +9,10 @@ import net.minecraftforge.fml.relauncher.Side;
 /**
  * ActiniumRT 的模组入口。
  *
- * <p>当前只承载框架：加载原生库、初始化 Vulkan 设备、注册 {@code /actrt} 命令用于自检。
- * 具体效果（光追等）会在框架之上重写后并入本构件。
+ * <p>加载原生库、初始化 Vulkan 设备、注册 {@code /actrt} 自检命令，并注册
+ * 硬件光线追踪太阳阴影（真实方块模型 BLAS/TLAS + alpha 裁剪，乘法叠加到世界画面）。
  */
-@Mod(modid = "actrt", name = "ActiniumRT", version = "0.1.1",
+@Mod(modid = "actrt", name = "ActiniumRT", version = "0.2.0",
         acceptedMinecraftVersions = "[1.12.2]", clientSideOnly = true)
 public final class ActiniumRt {
 
@@ -42,6 +42,14 @@ public final class ActiniumRt {
             int rc = NativeBridge.init();
             System.out.println("[ActiniumRT] init rc=" + rc
                     + (rc == 0 ? " dev=" + NativeBridge.deviceInfo() : ""));
+            // 阴影需要 Iris 深度：安装兼容包，然后由 RtShadowRenderer 在 GUI 阶段取深度。
+            CompatPack.install();
+            if (rc != 0) {
+                System.out.println("[ActiniumRT] 硬件光追不可用，阴影效果不会启用");
+            } else if (NativeBridge.hasAccel() != 1 || NativeBridge.hasRayQuery() != 1) {
+                System.out.println("[ActiniumRT] 设备不支持硬件光追 (accel=" + NativeBridge.hasAccel()
+                        + " rayQuery=" + NativeBridge.hasRayQuery() + ")，阴影效果不会启用");
+            }
         }
     }
 
@@ -49,6 +57,12 @@ public final class ActiniumRt {
     public void init(FMLInitializationEvent event) {
         if (event.getSide() != Side.CLIENT) return;
         MinecraftForge.EVENT_BUS.register(new CommandHandler());
+        if (NativeBridge.isAvailable() && NativeBridge.hasAccel() == 1 && NativeBridge.hasRayQuery() == 1) {
+            MinecraftForge.EVENT_BUS.register(new RtShadowRenderer());
+            System.out.println("[ActiniumRT] 硬件光追阴影已注册 (tick/世界事件)");
+        } else {
+            System.out.println("[ActiniumRT] 硬件光追不可用，未注册阴影渲染");
+        }
         System.out.println("[ActiniumRT] command /actrt registered");
     }
 }

@@ -61,10 +61,12 @@ public final class ProjectionInfo {
             double cy = Math.cos(ry), sy = Math.sin(ry);
             double cp = Math.cos(rp), sp = Math.sin(rp);
 
-            // 相机基向量（Minecraft 约定：yaw 绕 Y、pitch 绕 X）
-            float[] right = {(float) cy, 0f, (float) -sy};
-            float[] up = {(float) (sy * sp), (float) cp, (float) (cy * sp)};
-            float[] fwd = {(float) (-sy * cp), (float) sp, (float) (-cy * cp)};
+            // 相机基向量（Minecraft 1.12.2 约定：yaw=0 朝 +Z，pitch 为正时向下看）。
+            // 之前这里写成了 "yaw=0 朝 -Z、pitch 为正时向上" 的 OpenGL 约定，
+            // 导致反投影相机朝向相反，深度重建/阴影位置全错。
+            float[] right = {(float) -cy, 0f, (float) -sy};
+            float[] up = {(float) (-sy * sp), (float) cp, (float) (cy * sp)};
+            float[] fwd = {(float) (-sy * cp), (float) -sp, (float) (cy * cp)};
 
             float[] view = new float[16];
             view[0] = right[0]; view[4] = right[1]; view[8]  = right[2];
