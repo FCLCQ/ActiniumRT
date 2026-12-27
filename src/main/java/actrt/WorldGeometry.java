@@ -19,6 +19,7 @@ import org.joml.Vector3fc;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -370,17 +371,20 @@ public final class WorldGeometry {
 
     private static void rebuildTlas() {
         int count = 0;
+        // 注意：ByteBuffer.putFloat(index, v) 的 index 是「字节偏移」；这里用 FloatBuffer 的
+        // 浮点下标，避免 13 个 float 互相覆盖（之前把 13 当字节用，blasId 被写坏导致 buildTlas rc=6）。
+        FloatBuffer fb = INST_DATA.asFloatBuffer();
         for (int slot = 0; slot < MAX_SLOTS; slot++) {
             if (!SLOT_VALID[slot]) continue;
             int off = count * 13;
-            INST_DATA.putFloat(off, (float) (BLAS_BASE + slot));
+            fb.put(off, (float) (BLAS_BASE + slot));
             int bx = SLOT_SX[slot] * SEC, by = SLOT_SY[slot] * SEC, bz = SLOT_SZ[slot] * SEC;
-            INST_DATA.putFloat(off + 1, 1f); INST_DATA.putFloat(off + 2, 0f);
-            INST_DATA.putFloat(off + 3, 0f); INST_DATA.putFloat(off + 4, bx);
-            INST_DATA.putFloat(off + 5, 0f); INST_DATA.putFloat(off + 6, 1f);
-            INST_DATA.putFloat(off + 7, 0f); INST_DATA.putFloat(off + 8, by);
-            INST_DATA.putFloat(off + 9, 0f); INST_DATA.putFloat(off + 10, 0f);
-            INST_DATA.putFloat(off + 11, 1f); INST_DATA.putFloat(off + 12, bz);
+            fb.put(off + 1, 1f); fb.put(off + 2, 0f);
+            fb.put(off + 3, 0f); fb.put(off + 4, bx);
+            fb.put(off + 5, 0f); fb.put(off + 6, 1f);
+            fb.put(off + 7, 0f); fb.put(off + 8, by);
+            fb.put(off + 9, 0f); fb.put(off + 10, 0f);
+            fb.put(off + 11, 1f); fb.put(off + 12, bz);
             HEADER[HDR_INSTANCE_MAP + count] = slot;
             count++;
         }
