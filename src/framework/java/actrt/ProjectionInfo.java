@@ -16,8 +16,12 @@ public final class ProjectionInfo {
     private static final FloatBuffer MAT = BufferUtils.createFloatBuffer(16);
     /** RenderWorldLast 时 GL 里的真实投影矩阵（含动态 FOV / 疾跑 FOV 修正）。 */
     private static volatile float[] capturedProjection;
+    /** RenderWorldLast 时 GL 里的真实 modelview（含原版 bobbing / hurt 等视图变换）。 */
+    private static volatile float[] capturedModelview;
     /** 与 capturedProjection 同一帧的 partialTicks。 */
     private static volatile float capturedPartial = Float.NaN;
+    /** 上一帧相机矩阵来源，供渲染器记录诊断。 */
+    private static volatile String cameraPath = "?";
 
     private ProjectionInfo() {}
 
@@ -40,6 +44,13 @@ public final class ProjectionInfo {
             MAT.get(projCopy);
             capturedProjection = projCopy;
             MAT.rewind();
+            try {
+                FloatBuffer mv = BufferUtils.createFloatBuffer(16);
+                GL11.glGetFloatv(GL11.GL_MODELVIEW_MATRIX, mv);
+                float[] mvCopy = new float[16];
+                mv.get(mvCopy);
+                capturedModelview = mvCopy;
+            } catch (Throwable ignored) { capturedModelview = null; }
             float m10 = MAT.get(10); // [2][2]
             float m11 = MAT.get(11); // [2][3]，透视投影时为 -1
             float m14 = MAT.get(14); // [3][2]
@@ -114,11 +125,32 @@ public final class ProjectionInfo {
                     proj.m22((far + near) / (near - far)); proj.m23(-1f);
                     proj.m32((2f * far * near) / (near - far)); proj.m33(0f);
                 }
-                Matrix4f vp = proj.mul(view);
+                // 真实 GL modelview（RenderWorldLast 时世界的相机视图）是原版 bobbing/hurt/roll
+                // 的最终结果。先确认它和我们的 JOML 复刻是否一致：若一致，直接用 GL 视图
+                // （最准确），否则仍用 JOML 复刻并在日志中标注。
+                Matrix4f chosen = view;
+                String source = "joml";
+                float[] mv = capturedModelview;
+                if (mv != null) {
+                    float feetX = (float) (cam.prevPosX + (cam.posX - cam.prevPosX) * usePartial);
+                    float feetY = (float) (cam.prevPosY + (cam.posY - cam.prevPosY) * usePartial);
+                    float feetZ = (float) (cam.prevPosZ + (cam.posZ - cam.prevPosZ) * usePartial);
+                    Matrix4f glView = new Matrix4f().set(mv);
+                    Matrix4f glWorld = new Matrix4f(glView).translate(-feetX, -feetY, -feetZ);
+                    Matrix4f camRelExpected = new Matrix4f(view).translate(feetX, feetY, feetZ);
+                    float errCamRel = maxDiff(glView, camRelExpected);
+                    float errWorld = maxDiff(glWorld, view);
+                    if (errCamRel < 0.02f) { chosen = glWorld; source = "gl-modelview"; }
+                    else if (errWorld < 0.02f) { chosen = glView; source = "gl-world"; }
+                    else { source = "joml(err=" + errCamRel + "/" + errWorld + ")"; }
+                }
+                Matrix4f vp = proj.mul(chosen);
                 if (Math.abs(vp.determinant()) < 1e-12f) return null;
                 vp.invert();
                 float[] result = new float[16];
                 vp.get(result);
+                cameraPath = source + " bobView=" + mc.gameSettings.viewBobbing + " partial=" + usePartial
+                        + " yaw=" + yaw + " pitch=" + pitch;
                 return result;
             } catch (Throwable ignored) {
                 // 退回下面的手算路径
@@ -206,6 +238,20 @@ public final class ProjectionInfo {
         }
         return inv;
     }
+
+    /** 两个 4x4 矩阵的最大逐元素差（列主序）。 */
+    private static float maxDiff(Matrix4f a, Matrix4f b) {
+        float[] x = new float[16], y = new float[16];
+        a.get(x); b.get(y);
+        float m = 0f;
+        for (int i = 0; i < 16; i++) {
+            float d = Math.abs(x[i] - y[i]);
+            if (d > m) m = d;
+        }
+        return m;
+    }
+
+    public static String cameraPath() { return cameraPath; }
 
     public static float linearize(float depth) {
         float n = near;
