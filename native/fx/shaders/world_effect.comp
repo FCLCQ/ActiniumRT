@@ -100,11 +100,13 @@ void main() {
             if (camDist <= CAM_MAX_DIST) {
                 vec3 sun = normalize(pc.sunDir.xyz);
                 if (sun.y > 0.02) {
-                    // 阴影射线只需离开表面：沿视线朝相机方向抬 3cm，天然位于可见面外侧。
-                    // 之前用邻域深度差分算法线，标准深度下远处差分噪声大，玻璃这类细镂空
-                    // 图案的阴影会逐帧抖动/闪烁；这里完全不再依赖深度法线。
-                    vec3 lift = normalize(pC - pc.camPos.xyz);
-                    bool blocked = traceShadowRT(pC - lift * 0.03, sun, RAY_MAX);
+                    // 阴影射线要离开表面：朝相机方向 + 额外的向上分量。
+                    // 只朝相机抬升时，抬头看远处地面（视线几乎平行地面）的偏移也几乎是水平的，
+                    // 重建误差会让起点落在地面以下，整片远景自遮挡成横条黑影；加向上分量后
+                    // 在任何俯仰角下都能离开地面，同时对墙面仍然是"向外+向上"，不会穿墙。
+                    vec3 towardCam = normalize(pc.camPos.xyz - pC);
+                    vec3 lift = normalize(towardCam + vec3(0.0, 0.75, 0.0));
+                    bool blocked = traceShadowRT(pC + lift * 0.05, sun, RAY_MAX);
                     if (blocked) {
                         float fade = 1.0 - smoothstep(SHADOW_FADE_START, SHADOW_FADE_END, camDist);
                         factor = mix(1.0, SHADOW_FACTOR, fade);
