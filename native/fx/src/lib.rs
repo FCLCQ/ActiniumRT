@@ -702,8 +702,11 @@ impl Gpu {
         if pass as usize >= self.pipelines.len() {
             return Err(format!("pass {} out of range ({})", pass, self.pipelines.len()));
         }
+        // 查询池固定 64 个时间戳（两槽各 32 个 = 最多 16 个通道/帧）。
+        // 不能用 self.pass_us.len()：它在 read_slot 里会被替换成"上一帧的通道数"，
+        // 单通道渲染第一帧读回后长度变成 1，下一帧就会被误判成 "too many passes"。
         let q = (self.flip as u32) * 32 + self.frame_passes * 2;
-        if q as usize + 1 >= self.pass_us.len() { return Err("too many passes in one frame".into()); }
+        if q as usize + 1 >= 64 { return Err("too many passes in one frame".into()); }
         let cb = self.cb_active;
         self.device.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, self.query_pool, q);
         if let Err(e) = self.record_dispatch(pass, w, h, time) {
@@ -925,7 +928,12 @@ impl Gpu {
             self.frame_open = false;
             return Err(e);
         }
-        self.frame_end(w, h, out)
+        // 出错时必须关掉 frame_open，否则下一帧 frame_begin 会报
+        // "frame already open"，之后永远恢复不了。
+        match self.frame_end(w, h, out) {
+            Ok(()) => Ok(()),
+            Err(e) => { self.frame_open = false; Err(e) }
+        }
     }
 }
 
