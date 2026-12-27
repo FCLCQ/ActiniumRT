@@ -332,7 +332,8 @@ public final class RtWorld112 {
                     catch (Throwable t) { continue; }
                     if (model == null) continue;
                     Vec3d off;
-                    try { off = block.getOffset(actual, world, pos); } catch (Throwable t) { off = new Vec3d(0, 0, 0); }
+                    try { off = block.getOffset(actual, world, pos); } catch (Throwable t) { off = null; }
+                    if (off == null) off = Vec3d.ZERO;
                     float ox = (float) off.x, oy = (float) off.y, oz = (float) off.z;
                     for (int si = 0; si < 7 && !c.truncated; si++) {
                         EnumFacing side = si < 6 ? EnumFacing.values()[si] : null;
