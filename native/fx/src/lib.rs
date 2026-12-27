@@ -684,7 +684,10 @@ impl Gpu {
         self.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER,
             vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[], &[], &[to_read]);
         if depth_valid {
-            let n = self.depth_cap as u64;
+            // depth_cap 的单位是 float，复制/屏障大小必须乘 4 转成字节。
+            // 之前只拷了 depth_cap 字节（1/4 张深度图），着色器从第 34 行起读到零，
+            // 世界坐标/法线全错，阴影只在画面下方约 1/4 的区域出现——正是"被裁切"的根因。
+            let n = (self.depth_cap as u64) * 4;
             self.device.cmd_copy_buffer(cb, self.depth_staging, self.depth_buf,
                 &[vk::BufferCopy::default().size(n)]);
             let db = vk::BufferMemoryBarrier::default()
