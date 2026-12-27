@@ -27,8 +27,13 @@ if ! test -d "$(rustc --print target-libdir --target "$TARGET" 2>/dev/null)"; th
 fi
 
 cd "$ROOT/native"
-for f in fx/shaders/*.comp; do
-  glslangValidator -V --target-env vulkan1.2 -o "${f%.comp}.spv" "$f"
+# .comp → foo.spv；.vert/.frag → foo.vert.spv / foo.frag.spv（合成管线用）
+for f in fx/shaders/*.comp fx/shaders/*.vert fx/shaders/*.frag; do
+  case "$f" in
+    *.comp) out="${f%.comp}.spv" ;;
+    *) out="${f}.spv" ;;
+  esac
+  glslangValidator -V --target-env vulkan1.2 -o "$out" "$f"
 done
 
 cargo build --release --target "$TARGET"

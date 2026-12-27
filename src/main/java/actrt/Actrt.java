@@ -51,28 +51,45 @@ public class Actrt implements ModInitializer, ClientModInitializer {
             try {
                 String attach = ProbeDevice.attachGameDevice();
                 LOGGER.info("[actrt] 借用设备: {}", attach);
-                if (attach.startsWith("ok")) {
-                    int rc = NativeBridge.init();
-                    deviceReady = rc == 0;
-                    String out2 = "借用设备 initRc=" + rc + " passes=" + NativeBridge.passCount()
-                            + "\n" + NativeBridge.deviceInfo() + "\n\n" + Probe.run();
-                    Files.write(new File("/storage/emulated/0/FCL/.minecraft/actrt-game.txt").toPath(),
-                            out2.getBytes(StandardCharsets.UTF_8));
-                    LOGGER.info("[actrt] 游戏设备自检: {}", out2);
-                    // 读游戏主渲染目标的深度纹理
-                    String depth = ProbeDevice.probeGameDepth();
-                    Files.write(new File("/storage/emulated/0/FCL/.minecraft/actrt-depth.txt").toPath(),
-                            depth.getBytes(StandardCharsets.UTF_8));
-                    LOGGER.info("[actrt] 深度探针: {}", depth);
+                if (!attach.startsWith("ok")) {
+                    // 严格门禁：借不到游戏设备/光追未启用时不初始化，也不走任何软件或自建设备回退。
+                    deviceReady = false;
+                    String msg = "硬件光追不可用，效果已禁用：" + attach;
+                    LOGGER.warn("[actrt] {}", msg);
+                    try {
+                        Files.write(new File("/storage/emulated/0/FCL/.minecraft/actrt-game.txt").toPath(),
+                                msg.getBytes(StandardCharsets.UTF_8));
+                    } catch (Throwable ignored) {
+                    }
+                    return;
                 }
+                int rc = NativeBridge.init();
+                int rtReady = NativeBridge.rtReady();
+                String initError = NativeBridge.initError();
+                deviceReady = rc == 0 && rtReady == 1;
+                String out2 = "借用设备 initRc=" + rc + " rtReady=" + rtReady + " initError=" + initError
+                        + " passes=" + NativeBridge.passCount()
+                        + "\n" + NativeBridge.deviceInfo() + "\n\n" + Probe.run();
+                Files.write(new File("/storage/emulated/0/FCL/.minecraft/actrt-game.txt").toPath(),
+                        out2.getBytes(StandardCharsets.UTF_8));
+                LOGGER.info("[actrt] 游戏设备自检: {}", out2);
+                if (rc != 0 || rtReady != 1) {
+                    LOGGER.warn("[actrt] 初始化失败或硬件光追未就绪，效果禁用: initRc={} rtReady={} error={}",
+                            rc, rtReady, initError);
+                    return;
+                }
+                // 读游戏主渲染目标的深度纹理
+                String depth = ProbeDevice.probeGameDepth();
+                Files.write(new File("/storage/emulated/0/FCL/.minecraft/actrt-depth.txt").toPath(),
+                        depth.getBytes(StandardCharsets.UTF_8));
+                LOGGER.info("[actrt] 深度探针: {}", depth);
             } catch (Throwable t) {
                 LOGGER.warn("[actrt] 借用设备失败: {}", t.toString());
             }
         });
         // 进入世界后周期性地重跑深度探针（每 120 tick 一次），覆盖 actrt-depth.txt
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
-            if (!deviceProbed) return;
-            VoxelWorld.tick();
+            if (!deviceProbed || !deviceReady) return;
             WorldGeometry.tick();
             if (++depthTicks < 120) return;
             depthTicks = 0;

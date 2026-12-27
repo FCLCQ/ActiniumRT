@@ -12,16 +12,15 @@ import java.nio.ByteBuffer;
 /**
  * 每帧在世界渲染完成、HUD 清深度之前运行：
  * 1) 把引擎已记录的渲染命令提交出去；
- * 2) 在游戏自己的图形队列上运行原生 compute 效果（读主颜色/主深度 + 体素网格）；
+ * 2) 在游戏自己的图形队列上运行原生 compute 效果（只读主深度 + 硬件光追 TLAS）；
  * 3) 用原生 graphics pass 把结果写回主颜色（合成）。
  *
+ * 严格硬件光追：TLAS 未就绪/设备能力不足时直接停止效果并报告原因，没有体素/软件回退。
  * 同步等待本帧完成，属于最小可用实现；之后可改为延迟一帧/异步。
  * 紧急关闭：在 .minecraft 目录放一个 actrt-effect-off 文件。
  */
 public final class EffectRunner {
     private static final File OFF_FILE = new File("/storage/emulated/0/FCL/.minecraft/actrt-effect-off");
-    // 调试开关：存在此文件时强制不绑定 TLAS，让着色器回退到体素/形状表 DDA 阴影
-    private static final File RT_OFF_FILE = new File("/storage/emulated/0/FCL/.minecraft/actrt-rt-off");
     private static final int PASS_WORLD_EFFECT = 4;
     private static final double SCALE = 0.5;
     // 与探针保持 64x36：避免每帧在 1x1 与 64x36 之间重建场景上传纹理。
@@ -31,15 +30,30 @@ public final class EffectRunner {
     private static boolean loggedOn;
     private static int failCount;
     private static long lastLogMs;
+    private static long lastUnavailableLogMs;
 
     private EffectRunner() {}
 
     public static boolean enabled() {
-        return !disabled && !OFF_FILE.exists() && Actrt.isDeviceReady() && NativeBridge.isAvailable();
+        return !disabled && !OFF_FILE.exists() && Actrt.isDeviceReady()
+                && NativeBridge.isAvailable() && NativeBridge.rtReady() == 1;
+    }
+
+    /** 光追未就绪时明确报告原因，绝不在没有 TLAS 的情况下伪造效果。 */
+    private static void unavailable(String reason) {
+        long now = System.currentTimeMillis();
+        if (now - lastUnavailableLogMs > 5000) {
+            lastUnavailableLogMs = now;
+            Actrt.LOGGER.warn("[actrt] 硬件光追未就绪，已暂停效果: {}", reason);
+        }
     }
 
     public static void frame(RenderTarget rt, CameraRenderState camera, float sunAngle) {
         if (!enabled() || rt == null) return;
+        if (!WorldGeometry.tlasReady() || WorldGeometry.tlasId() == 0) {
+            unavailable("TLAS 尚未构建完成（等待世界几何/加速结构）");
+            return;
+        }
         boolean opened = false;
         try {
             Object cv = rt.getColorTextureView();
@@ -63,12 +77,10 @@ public final class EffectRunner {
             if (rc != 0) throw new IllegalStateException("setFrameCamera rc=" + rc);
             NativeBridge.bindExternalTexture(0, colorView.vkImageView(), colorTex.vkImage(), 0);
             NativeBridge.bindExternalTexture(1, depthView.vkImageView(), depthTex.vkImage(), 1);
-            NativeBridge.bindBuffer(1, VoxelWorld.bufferId());
-            NativeBridge.bindBuffer(2, VoxelWorld.shapeBufferId());
             NativeBridge.bindBuffer(4, WorldGeometry.auxHeaderBufferId());
             NativeBridge.bindBuffer(5, WorldGeometry.auxVertexBufferId());
-            int accelId = (WorldGeometry.tlasReady() && !RT_OFF_FILE.exists()) ? WorldGeometry.tlasId() : 0;
-            NativeBridge.bindAccel(accelId);
+            int accelRc = NativeBridge.bindAccel(WorldGeometry.tlasId());
+            if (accelRc != 0) throw new IllegalStateException("bindAccel rc=" + accelRc);
             int b = NativeBridge.beginFrame(DUMMY_W, DUMMY_H, DUMMY_SCENE, null, 0, 0);
             if (b != 0) throw new IllegalStateException("beginFrame rc=" + b);
             opened = true;
@@ -79,9 +91,8 @@ public final class EffectRunner {
             if (e != 0) throw new IllegalStateException("endFrameCompose rc=" + e);
             if (!loggedOn) {
                 loggedOn = true;
-                Actrt.LOGGER.info("[actrt] 世界效果合成已启用 效果={}x{} 主目标={}x{} 阴影路径={}",
-                        ew, eh, mainW, mainH,
-                        (WorldGeometry.tlasReady() && !RT_OFF_FILE.exists()) ? "硬件光追(TLAS)" : "体素DDA后备");
+                Actrt.LOGGER.info("[actrt] 世界效果合成已启用 效果={}x{} 主目标={}x{} 阴影路径=硬件光追(TLAS)",
+                        ew, eh, mainW, mainH);
             }
             failCount = 0;
         } catch (Throwable t) {
@@ -102,8 +113,6 @@ public final class EffectRunner {
             try {
                 NativeBridge.bindExternalTexture(0, 0, 0, 1);
                 NativeBridge.bindExternalTexture(1, 0, 0, 1);
-                NativeBridge.bindBuffer(1, 0);
-                NativeBridge.bindBuffer(2, 0);
                 NativeBridge.bindBuffer(4, 0);
                 NativeBridge.bindBuffer(5, 0);
                 NativeBridge.bindAccel(0);

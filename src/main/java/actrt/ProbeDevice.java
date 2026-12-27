@@ -27,22 +27,37 @@ public final class ProbeDevice {
             if (!(backend instanceof VulkanDevice vd)) return "不是 Vulkan 后端";
             VkDevice vk = vd.vkDevice();
             VkInstance vki = vd.instance().vkInstance();
-            int[] qfam = new int[1];
-            long qaddr = 0;
-            try (MemoryStack stack = stackPush()) {
-                IntBuffer n = stack.ints(0);
-                VK10.vkEnumeratePhysicalDevices(vki, n, null);
-                PointerBuffer pds = stack.mallocPointer(n.get(0));
-                VK10.vkEnumeratePhysicalDevices(vki, n, pds);
-                long physAddr = pds.get(0);
-                // 必须用游戏的图形队列：引擎所有渲染都提交在 graphicsQueue，
-                // 纹理按 EXCLUSIVE 共享创建；换到 computeQueue（另一个队列族）会违反队列族所有权。
-                var queue = vd.graphicsQueue();
-                qaddr = queue.vkQueue().address();
-                qfam[0] = queue.queueFamilyIndex();
-                int rc = NativeBridge.setExternalDevice(vki.address(), physAddr, vk.address(), qaddr, qfam[0]);
-                return "ok rc=" + rc + " device=0x" + Long.toHexString(vk.address()) + " qfam=" + qfam[0];
+
+            // 第一步：核对游戏设备真正启用的 FeatureSet（不是物理设备“声称支持”）。
+            var enabled = ((actrt.mixin.VulkanDeviceAccessor) vd).actrt$getEnabledFeatures();
+            var required = RtSupport.requiredFeatureSet();
+            if (enabled == null) {
+                return "硬件光追未启用：读不到游戏 VulkanDevice 的 enabledFeatures";
             }
+            if (!enabled.contains(required)) {
+                java.util.Set<String> missingExt = new java.util.TreeSet<>(required.extensions());
+                missingExt.removeAll(enabled.extensions());
+                java.util.Set<String> missingFeat = new java.util.TreeSet<>();
+                for (var f : required.features()) {
+                    if (!enabled.features().contains(f)) missingFeat.add(f.name());
+                }
+                return "硬件光追未启用：游戏设备缺少扩展" + missingExt + " 特性" + missingFeat
+                        + "（物理设备不支持或 Renderpearl 未启用）";
+            }
+
+            // 第二步：用 createDevice 捕获的物理设备，而不是盲取枚举的第 0 个。
+            long physAddr = RtSupport.physicalDeviceAddress;
+            if (physAddr == 0) {
+                return "硬件光追未启用：未能从游戏 createDevice 捕获物理设备";
+            }
+            // 必须用游戏的图形队列：引擎所有渲染都提交在 graphicsQueue，
+            // 纹理按 EXCLUSIVE 共享创建；换到 computeQueue（另一个队列族）会违反队列族所有权。
+            var queue = vd.graphicsQueue();
+            long qaddr = queue.vkQueue().address();
+            int qfam = queue.queueFamilyIndex();
+            int rc = NativeBridge.setExternalDevice(vki.address(), physAddr, vk.address(), qaddr, qfam, true);
+            if (rc != 1) return "登记借用设备失败 rc=" + rc;
+            return "ok rc=" + rc + " device=0x" + Long.toHexString(vk.address()) + " qfam=" + qfam;
         } catch (Throwable t) {
             return "异常: " + t;
         }

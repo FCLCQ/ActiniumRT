@@ -45,7 +45,10 @@ public final class NativeBridge {
     public static boolean isAvailable() { return available; }
     public static String error() { return error; }
 
-    /** 创建 Vulkan 设备。成功时返回 0。 */
+    /**
+     * 创建/接管 Vulkan 设备并校验硬件光追能力。
+     * 成功返回 0；硬件光追能力不足返回 9（原因用 initError() 读取）；其他错误返回 1。
+     */
     public static native int init();
     /**
      * 渲染一帧特效。
@@ -118,7 +121,22 @@ public final class NativeBridge {
     public static native int bindExternalTexture(int slot, long view, long image, int aspect);
 
     /** 登记外部（借用的）Vulkan 设备句柄：VkInstance、VkPhysicalDevice、VkDevice、VkQueue 地址与队列族。 */
-    public static native int setExternalDevice(long instance, long phys, long device, long queue, int queueFamily);
+    public static native int setExternalDevice(long instance, long phys, long device, long queue, int queueFamily, boolean rtVerified);
+
+    /** 初始化失败原因（空串表示没有记录）。 */
+    public static native String initError();
+
+    /** 原生设备是否真的启用了 accelerationStructure + ray_query（1 是、0 否）。 */
+    public static native int rtReady();
+
+    /** 释放已经替换掉的旧 BLAS 资源（需要等 GPU 空闲；在 TLAS 重建成功后调用）。 */
+    public static native int flushRetired();
+
+    /** 把一个暂时不用的 BLAS 移入延迟销毁队列（等新 TLAS 建好、GPU 空闲后才销毁）。 */
+    public static native int retireAccel(int id);
+
+    /** 释放一个不再使用的通用缓冲（等 GPU 空闲后销毁；不能是仍在绑定槽里的缓冲）。 */
+    public static native int releaseBuffer(int id);
 
     /** 设置自定义 Vulkan ICD json 路径（例如 Turnip）；需在 init() 之前调用，返回 1 表示已接受。 */
     public static native int setVulkanIcd(String path);

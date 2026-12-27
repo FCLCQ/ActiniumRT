@@ -97,6 +97,7 @@ public final class WorldGeometry {
     private static boolean initialized;
     private static boolean instBufReady;
     private static boolean auxReady;
+    private static boolean tlasBuilt;
     private static boolean tlasReady;
     private static boolean tlasDirty;
     private static boolean headerDirty;
@@ -133,7 +134,7 @@ public final class WorldGeometry {
                 builtSections = 0;
                 totalVertices = 0;
             }
-            if (!ensureAuxBuffers()) return; // 辅助缓冲不可用：不建 TLAS，自动走体素后备
+            if (!ensureAuxBuffers()) return; // 辅助缓冲不可用：不建 TLAS，EffectRunner 会停止光追并报告原因
             Vec3 cam = mc.gameRenderer.mainCamera().position();
             int csx = Math.floorDiv((int) Math.floor(cam.x), SEC);
             int csy = Math.floorDiv((int) Math.floor(cam.y), SEC);
@@ -186,6 +187,7 @@ public final class WorldGeometry {
             }
             if (headerDirty) {
                 if (!uploadHeader()) tlasReady = false;
+                else if (tlasBuilt) tlasReady = true;
             }
         } catch (Throwable t) {
             long now = System.currentTimeMillis();
@@ -197,6 +199,12 @@ public final class WorldGeometry {
     }
 
     private static void resetAll() {
+        // 旧 TLAS 可能仍引用这些 BLAS：先移入延迟销毁队列（新 TLAS 建好后再 flush），
+        // 段的顶点缓冲不依赖 TLAS，可以立即释放（原生会等 GPU 空闲）。
+        for (int slot : ACTIVE.values()) {
+            NativeBridge.retireAccel(BLAS_BASE + slot);
+            NativeBridge.releaseBuffer(VBUF_BASE + slot);
+        }
         ACTIVE.clear();
         NEEDED.clear();
         PENDING.clear();
@@ -210,6 +218,7 @@ public final class WorldGeometry {
         java.util.Arrays.fill(HEADER, 0);
         matCount = 0;
         lastCsX = Integer.MIN_VALUE;
+        tlasBuilt = false;
         tlasReady = false;
         tlasDirty = false;
         tlasInstances = 0;
@@ -235,6 +244,9 @@ public final class WorldGeometry {
             if (!nowNeeded.contains(e.getKey())) {
                 int slot = e.getValue();
                 SLOT_VALID[slot] = false;
+                // BLAS 延迟到新 TLAS 构建成功后再销毁；顶点缓冲可立即释放（等 GPU 空闲）。
+                NativeBridge.retireAccel(BLAS_BASE + slot);
+                NativeBridge.releaseBuffer(VBUF_BASE + slot);
                 FREE_SLOTS.add(slot);
                 DIRTY.remove(e.getKey());
                 it.remove();
@@ -266,12 +278,12 @@ public final class WorldGeometry {
         if (auxReady) return true;
         int rc = NativeBridge.createBuffer(AUX_HDR_BUF, HDR_BYTES);
         if (rc != 0) {
-            warnThrottled("[actrt] 光追辅助表头缓冲创建失败 rc=" + rc + "，暂时使用体素后备");
+            warnThrottled("[actrt] 光追辅助表头缓冲创建失败 rc=" + rc + "，硬件光追暂停（无软件回退）");
             return false;
         }
         rc = NativeBridge.createBuffer(AUX_VERT_BUF, AUX_VERT_BYTES);
         if (rc != 0) {
-            warnThrottled("[actrt] 光追辅助顶点缓冲创建失败 rc=" + rc + "，暂时使用体素后备");
+            warnThrottled("[actrt] 光追辅助顶点缓冲创建失败 rc=" + rc + "，硬件光追暂停（无软件回退）");
             return false;
         }
         auxReady = true;
@@ -374,20 +386,26 @@ public final class WorldGeometry {
         }
         headerDirty = true;
         if (count == 0) {
+            tlasBuilt = false;
             tlasReady = false;
             tlasInstances = 0;
             return;
         }
-        if (!ensureInstanceBuffer()) { tlasReady = false; return; }
+        if (!ensureInstanceBuffer()) { tlasBuilt = false; tlasReady = false; return; }
         int bytes = count * 13 * 4;
         int rc = NativeBridge.uploadBuffer(INST_BUF, INST_DATA, bytes);
         if (rc == 0) rc = NativeBridge.buildTlas(TLAS, INST_BUF, count);
         if (rc != 0) {
+            tlasBuilt = false;
             tlasReady = false;
             warnThrottled("[actrt] TLAS 构建失败 rc=" + rc + " 实例=" + count);
             return;
         }
+        // 新 TLAS 已经引用最新 BLAS，旧 TLAS 已在原生 buildTlas 内被替换并销毁；
+        // 现在才安全地释放被替换下来的旧 BLAS（原生会先等 GPU 空闲）。
+        NativeBridge.flushRetired();
         boolean changed = count != tlasInstances;
+        tlasBuilt = true;
         tlasReady = true;
         tlasInstances = count;
         if (changed) Actrt.LOGGER.info("[actrt] RT TLAS 实例={} 已建段={} 顶点={}", count, builtSections, totalVertices);

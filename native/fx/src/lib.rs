@@ -33,7 +33,8 @@ const BIND_SLOTS: usize = SLOTS as usize + 2;
 static ICD_JSON: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// 借用的外部设备句柄：(VkInstance, VkPhysicalDevice, VkDevice, VkQueue, 队列族)。
-static EXTERNAL: std::sync::Mutex<Option<(u64, u64, u64, u64, u32)>> = std::sync::Mutex::new(None);
+static EXTERNAL: std::sync::Mutex<Option<(u64, u64, u64, u64, u32, bool)>> = std::sync::Mutex::new(None);
+static LAST_INIT_ERROR: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
 /// 借用的外部图像视图：每槽位一个 VkImageView 原始地址（0 表示该槽未借用）。
 static EXTERNAL_VIEWS: std::sync::Mutex<[u64; 4]> = std::sync::Mutex::new([0; 4]);
@@ -168,6 +169,11 @@ struct Gpu {
     accel_top: std::collections::HashMap<u32, bool>,
     /// 当前绑到 binding 2 的加速结构 id。
     bound_accel: u32,
+    /// 已被新 BLAS 替换、但可能仍被旧 TLAS 引用的旧 BLAS。等新 TLAS 构建成功并
+    /// 调用 flushRetired（等待 GPU 空闲）后才真正销毁。
+    retired_accels: Vec<(vk::AccelerationStructureKHR, vk::Buffer, vk::DeviceMemory)>,
+    /// minAccelerationStructureScratchOffsetAlignment（至少 1）。
+    as_scratch_align: u64,
     /// 输入纹理：id -> (image, view, memory, w, h)。给通道传入任意图像。
     textures: std::collections::HashMap<u32,
         (vk::Image, vk::ImageView, vk::DeviceMemory, u32, u32, vk::Sampler)>,
@@ -223,6 +229,12 @@ unsafe fn system_entry() -> Result<ash::Entry, String> {
     Ok(ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr: gipa }))
 }
 
+#[inline]
+fn align_up(v: u64, align: u64) -> u64 {
+    let a = align.max(1);
+    (v + a - 1) & !(a - 1)
+}
+
 fn mem_type(inst: &ash::Instance, phys: vk::PhysicalDevice, bits: u32, flags: vk::MemoryPropertyFlags) -> u32 {
     let props = unsafe { inst.get_physical_device_memory_properties(phys) };
     for i in 0..props.memory_type_count {
@@ -259,10 +271,6 @@ impl Gpu {
             vk::DescriptorSetLayoutBinding::default().binding(3)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::FRAGMENT),
-            // binding 4：非完整方块的形状表（盒子数 + AABB 列表），见 VoxelWorld / world_effect.comp
-            vk::DescriptorSetLayoutBinding::default().binding(4)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
             // binding 5：光追辅助表头（实例→槽位映射、材质表、alpha 掩码）
             vk::DescriptorSetLayoutBinding::default().binding(5)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1)
@@ -276,7 +284,7 @@ impl Gpu {
             .map_err(|e| format!("dsl: {:?}", e))?;
         let sizes = [
             vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(SLOTS + 4),
+                .descriptor_count(SLOTS + 3),
             vk::DescriptorPoolSize::default().ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(SLOTS),
             vk::DescriptorPoolSize::default().ty(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR).descriptor_count(1),
@@ -405,6 +413,12 @@ impl Gpu {
         let as_loader = if has_as {
             Some(ash::khr::acceleration_structure::Device::new(&instance, &device))
         } else { None };
+        let as_scratch_align = if has_as {
+            let mut ap = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut ap);
+            instance.get_physical_device_properties2(phys, &mut p2);
+            (ap.min_acceleration_structure_scratch_offset_alignment as u64).max(1)
+        } else { 1 };
         let mut gpu = Gpu { entry, instance, device, phys, queue, pool, layout, desc_pool, desc_set,
                  pipe_layout, pipelines, shaders,
                  out_buf: vk::Buffer::null(), out_mem: vk::DeviceMemory::null(),
@@ -423,6 +437,7 @@ impl Gpu {
                  flip: 0, pending: [false; 2], last_n: 0, created: 0, destroyed: 0,
                  accels: std::collections::HashMap::new(), accel_top: std::collections::HashMap::new(),
                  bound_accel: 0,
+                 retired_accels: Vec::new(), as_scratch_align,
                  textures: std::collections::HashMap::new(), bound_tex: 0,
                  bound_buffers: [0; BIND_SLOTS], bound_textures: [0; SLOTS as usize],
                  resources: std::collections::HashMap::new(),
@@ -457,7 +472,7 @@ impl Gpu {
     unsafe fn new() -> Result<Gpu, String> {
         let entry = system_entry()?;
         // 外部设备模式：不建设备，直接用借用的 instance/device/queue。
-        if let Some((ri, rp, rd, rq, rfam)) = EXTERNAL.lock().ok().and_then(|s| *s) {
+        if let Some((ri, rp, rd, rq, rfam, rt_verified)) = EXTERNAL.lock().ok().and_then(|s| *s) {
             use ash::vk::Handle;
             let instance = ash::Instance::load(entry.static_fn(), vk::Instance::from_raw(ri));
             let device = ash::Device::load(instance.fp_v1_0(), vk::Device::from_raw(rd));
@@ -472,15 +487,43 @@ impl Gpu {
                 vk::PhysicalDeviceType::CPU => "cpu",
                 _ => "other",
             };
+            // 借用的设备不能假设它启用了光追：重新核对真实物理设备的扩展、特性，
+            // 并要求 Java 侧确认 Renderpearl 的 enabledFeatures 确实包含全部光追能力。
+            if !rt_verified {
+                return Err("RT_CAPABILITY: 游戏侧未确认光追 FeatureSet 已启用".to_string());
+            }
+            let exts: Vec<String> = instance.enumerate_device_extension_properties(phys)
+                .map(|v| v.iter().map(|e| CStr::from_ptr(e.extension_name.as_ptr())
+                    .to_string_lossy().to_string()).collect()).unwrap_or_default();
+            let mut missing: Vec<&str> = Vec::new();
+            for need in ["VK_KHR_acceleration_structure", "VK_KHR_ray_query",
+                         "VK_KHR_deferred_host_operations", "VK_KHR_buffer_device_address"] {
+                if !exts.iter().any(|e| e == need) { missing.push(need); }
+            }
+            let mut q_bda = vk::PhysicalDeviceBufferDeviceAddressFeatures::default();
+            let mut q_as = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+            let mut q_rq = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+            let mut query = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut q_bda).push_next(&mut q_as).push_next(&mut q_rq);
+            instance.get_physical_device_features2(phys, &mut query);
+            let has_bda = q_bda.buffer_device_address == vk::TRUE;
+            let has_as = q_as.acceleration_structure == vk::TRUE;
+            let has_rq = q_rq.ray_query == vk::TRUE;
+            if !missing.is_empty() || !has_bda || !has_as || !has_rq {
+                return Err(format!(
+                    "RT_CAPABILITY: 借用设备 {} 不满足硬件光追要求：缺少扩展 {:?}，bufferDeviceAddress={} accelerationStructure={} rayQuery={}",
+                    name, missing, has_bda, has_as, has_rq));
+            }
             let info = format!(
-                "device={} vendor=0x{:04x} api={}.{}.{} type={} driver=0x{:08x} features=external,qfam={} ext.rayQuery,ext.accelStructure",
+                "device={} vendor=0x{:04x} api={}.{}.{} type={} driver=0x{:08x} features=external,bda=1,as=1,rq=1,qfam={}",
                 name, props.vendor_id,
                 vk::api_version_major(props.api_version), vk::api_version_minor(props.api_version),
                 vk::api_version_patch(props.api_version), dev_type, props.driver_version, rfam);
-            log(&format!("device(外部借用): {} api={}.{}.{} qfam={}", name,
+            log(&format!("device(外部借用): {} api={}.{}.{} qfam={} bda=1 as=1 rq=1",
+                name,
                 vk::api_version_major(props.api_version), vk::api_version_minor(props.api_version),
                 vk::api_version_patch(props.api_version), rfam));
-            return Self::assemble(entry, instance, device, phys, queue, rfam, info, true, true,
+            return Self::assemble(entry, instance, device, phys, queue, rfam, info, has_as, has_rq,
                 None, false, false);
         }
         let app = vk::ApplicationInfo::default()
@@ -591,6 +634,10 @@ impl Gpu {
                 dev_exts.push(ash::khr::deferred_host_operations::NAME.as_ptr());
                 if has_rq { dev_exts.push(ash::khr::ray_query::NAME.as_ptr()); }
             }
+        }
+        if !has_as || !has_rq {
+            return Err(format!("RT_CAPABILITY: 自建设备不支持硬件光追（accelStructure={} rayQuery={}）；本模组只允许硬件光追路径",
+                has_as, has_rq));
         }
         let mut bda = vk::PhysicalDeviceBufferDeviceAddressFeatures::default().buffer_device_address(has_as);
         let mut asf = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(has_as);
@@ -768,9 +815,8 @@ impl Gpu {
             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
             .image_info(&imgs));
 
-        // binding 3：场景深度 / 世界体素缓冲。优先用 bindBuffer 槽位 1 指定的资源；
+        // binding 3：通用存储缓冲（探针的相机/深度等）。优先用 bindBuffer 槽位 1 指定的资源；
         // 否则用 beginFrame 上传的深度；都没有时用 1 个 float 的零缓冲。
-        // （之前这里从未写入，声明了 binding 3 的着色器会读到未定义/空描述符。）
         let (b3, range3) = match self.bound_buffers[1] {
             id if id != 0 => match self.resources.get(&id) {
                 Some((b, _, size)) => (*b, *size),
@@ -789,20 +835,6 @@ impl Gpu {
             .dst_set(self.desc_set).dst_binding(3)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .buffer_info(&b3_info));
-
-        // binding 4：方块形状表（bindBuffer 槽位 2 指定；未绑定时给 4 字节占位缓冲）。
-        let (b4, range4) = match self.bound_buffers[2] {
-            id if id != 0 => match self.resources.get(&id) {
-                Some((b, _, size)) => (*b, *size),
-                None => (self.dummy_depth, 4),
-            },
-            _ => (self.dummy_depth, 4),
-        };
-        let b4_info = [vk::DescriptorBufferInfo::default().buffer(b4).range(range4)];
-        writes.push(vk::WriteDescriptorSet::default()
-            .dst_set(self.desc_set).dst_binding(4)
-            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-            .buffer_info(&b4_info));
 
         // binding 5/6：光追辅助表头与辅助顶点（bindBuffer 槽位 4/5）。
         let (b5, range5) = match self.bound_buffers[4] {
@@ -996,8 +1028,6 @@ impl Gpu {
         pc[11] = 0.0f32.to_bits();
         for i in 0..16 { pc[12 + i] = cam.inv_view_proj[i].to_bits(); }
         for i in 0..3 { pc[28 + i] = cam.cam_pos[i].to_bits(); }
-        // camPos.w 复用为“本帧是否绑定了 TLAS”：1 = 走硬件光追 ray_query，0 = 体素 DDA 后备
-        pc[31] = if self.bound_accel != 0 { 1.0f32.to_bits() } else { 0.0f32.to_bits() };
         let pcbytes: &[u8] = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 128);
         let gx = (w as u32 + 7) / 8;
         let gy = (h as u32 + 7) / 8;
@@ -1125,6 +1155,25 @@ impl Gpu {
         self.frame_passes = 0;
         if self.cb_active != vk::CommandBuffer::null() {
             let _ = self.device.end_command_buffer(self.cb_active);
+        }
+    }
+
+    /// 销毁已经被新 TLAS 取代的旧 BLAS。调用时机必须是“新 TLAS 构建成功之后”；
+    /// 这里再等待一次 GPU 空闲，确保没有在途命令仍引用旧资源后才释放。
+    unsafe fn flush_retired(&mut self) {
+        if self.retired_accels.is_empty() { return; }
+        let _ = self.device.device_wait_idle();
+        if let Some(loader) = self.as_loader.clone() {
+            for (a, b, m) in self.retired_accels.drain(..) {
+                if a != vk::AccelerationStructureKHR::null() {
+                    loader.destroy_acceleration_structure(a, None);
+                    self.destroyed += 1;
+                }
+                if b != vk::Buffer::null() { self.device.destroy_buffer(b, None); self.destroyed += 1; }
+                if m != vk::DeviceMemory::null() { self.device.free_memory(m, None); self.destroyed += 1; }
+            }
+        } else {
+            self.retired_accels.clear();
         }
     }
 
@@ -1296,7 +1345,9 @@ impl Drop for Gpu {
                 du.destroy_debug_utils_messenger(m, None);
                 self.destroyed += 1;
             }
-            if let Some(loader) = &self.as_loader {
+            if let Some(loader) = self.as_loader.clone() {
+                // 先销毁仍挂在 accels 里的 TLAS/BLAS（TLAS 可能引用 retired 里的 BLAS），
+                // 再销毁 retired 中的旧 BLAS，顺序不能反。
                 for (_, (a, b, m, _)) in self.accels.drain() {
                     if a != vk::AccelerationStructureKHR::null() {
                         loader.destroy_acceleration_structure(a, None); self.destroyed += 1;
@@ -1304,7 +1355,14 @@ impl Drop for Gpu {
                     if b != vk::Buffer::null() { dev.destroy_buffer(b, None); self.destroyed += 1; }
                     if m != vk::DeviceMemory::null() { dev.free_memory(m, None); self.destroyed += 1; }
                 }
-            } else { self.accels.clear(); }
+                for (a, b, m) in self.retired_accels.drain(..) {
+                    if a != vk::AccelerationStructureKHR::null() {
+                        loader.destroy_acceleration_structure(a, None); self.destroyed += 1;
+                    }
+                    if b != vk::Buffer::null() { dev.destroy_buffer(b, None); self.destroyed += 1; }
+                    if m != vk::DeviceMemory::null() { dev.free_memory(m, None); self.destroyed += 1; }
+                }
+            } else { self.retired_accels.clear(); self.accels.clear(); }
             for (_, (img, view, mem, _, _, _samp)) in self.textures.drain() {
                 if view != vk::ImageView::null() { dev.destroy_image_view(view, None); self.destroyed += 1; }
                 if img != vk::Image::null() { dev.destroy_image(img, None); self.destroyed += 1; }
@@ -1372,8 +1430,37 @@ pub extern "system" fn Java_actrt_NativeBridge_init(_env: *mut c_void, _this: *m
         if h.0.is_some() { return 0; }
     }
     match unsafe { Gpu::new() } {
-        Ok(g) => { let mut h = GPU.lock().unwrap(); h.0 = Some(g); 0 }
-        Err(e) => { log(&format!("init failed: {}", e)); 1 }
+        Ok(g) => {
+            if let Ok(mut err) = LAST_INIT_ERROR.lock() { err.clear(); }
+            let mut h = GPU.lock().unwrap();
+            h.0 = Some(g);
+            0
+        }
+        Err(e) => {
+            log(&format!("init failed: {}", e));
+            if let Ok(mut err) = LAST_INIT_ERROR.lock() { *err = e.clone(); }
+            if e.starts_with("RT_CAPABILITY") { 9 } else { 1 }
+        }
+    }
+}
+
+/// 上次 init() 失败的原因；成功后为空串。
+#[no_mangle]
+pub extern "system" fn Java_actrt_NativeBridge_initError(
+    env: *mut c_void, _this: *mut c_void,
+) -> *mut c_void {
+    let text = LAST_INIT_ERROR.lock().map(|s| s.clone()).unwrap_or_default();
+    unsafe { new_string_utf(env, &text) }
+}
+
+/// 原生设备是否真的启用了 accelerationStructure + ray_query；1 = 是，0 = 否/未初始化。
+#[no_mangle]
+pub extern "system" fn Java_actrt_NativeBridge_rtReady(
+    _env: *mut c_void, _this: *mut c_void,
+) -> i32 {
+    match GPU.lock().unwrap().0.as_ref() {
+        Some(gpu) if gpu.ray_query && gpu.as_loader.is_some() => 1,
+        _ => 0,
     }
 }
 
@@ -1492,6 +1579,68 @@ pub extern "system" fn Java_actrt_NativeBridge_abortFrame(_env: *mut c_void, _th
     }
 }
 
+/// 释放已经被新 TLAS 取代的旧 BLAS（等待 GPU 空闲后销毁）。由 Java 侧在 TLAS 重建
+/// 成功后调用；不要在 TLAS 重建失败时调用，否则旧 TLAS 会引用已销毁的 BLAS。
+#[no_mangle]
+pub extern "system" fn Java_actrt_NativeBridge_flushRetired(
+    _env: *mut c_void, _this: *mut c_void,
+) -> i32 {
+    let mut g = GPU.lock().unwrap();
+    match g.0.as_mut() {
+        Some(gpu) => { unsafe { gpu.flush_retired(); } 0 }
+        None => 5,
+    }
+}
+
+/// 把一个 BLAS 移入延迟销毁队列：旧 TLAS 可能仍引用它，必须等新 TLAS 构建成功/替换
+/// 后再调用 flushRetired() 才会真正销毁。
+#[no_mangle]
+pub extern "system" fn Java_actrt_NativeBridge_retireAccel(
+    _env: *mut c_void, _this: *mut c_void, id: i32,
+) -> i32 {
+    if id <= 0 { return 2; }
+    let mut g = GPU.lock().unwrap();
+    match g.0.as_mut() {
+        Some(gpu) => {
+            if gpu.accel_top.get(&(id as u32)).copied() == Some(true) { return 7; } // 不延迟销毁 TLAS
+            match gpu.accels.remove(&(id as u32)) {
+                Some((a, b, m, _)) => {
+                    gpu.retired_accels.push((a, b, m));
+                    if gpu.bound_accel == id as u32 { gpu.bound_accel = 0; }
+                    0
+                }
+                None => 6,
+            }
+        }
+        None => 5,
+    }
+}
+
+/// 释放一个不再使用的存储缓冲（例如被窗口淘汰的段顶点缓冲）。
+/// 不能释放仍被 descriptor 槽绑定的缓冲；销毁前等待 GPU 空闲。
+#[no_mangle]
+pub extern "system" fn Java_actrt_NativeBridge_releaseBuffer(
+    _env: *mut c_void, _this: *mut c_void, id: i32,
+) -> i32 {
+    if id <= 0 { return 2; }
+    let mut g = GPU.lock().unwrap();
+    match g.0.as_mut() {
+        Some(gpu) => unsafe {
+            if gpu.bound_buffers.iter().any(|&x| x == id as u32) { return 7; }
+            match gpu.resources.remove(&(id as u32)) {
+                Some((b, m, _)) => {
+                    let _ = gpu.device.device_wait_idle();
+                    if b != vk::Buffer::null() { gpu.device.destroy_buffer(b, None); }
+                    if m != vk::DeviceMemory::null() { gpu.device.free_memory(m, None); }
+                    0
+                }
+                None => 6,
+            }
+        },
+        None => 5,
+    }
+}
+
 /// 运行时断言计数与最近消息（设备无 validation layer 时的主要检查手段）。
 #[no_mangle]
 pub extern "system" fn Java_actrt_NativeBridge_checkLog(
@@ -1528,11 +1677,12 @@ pub extern "system" fn Java_actrt_NativeBridge_bindExternalTexture(
 #[no_mangle]
 pub extern "system" fn Java_actrt_NativeBridge_setExternalDevice(
     _env: *mut c_void, _this: *mut c_void,
-    instance: i64, phys: i64, device: i64, queue: i64, qfam: i32,
+    instance: i64, phys: i64, device: i64, queue: i64, qfam: i32, rt_verified: u8,
 ) -> i32 {
     if instance == 0 || phys == 0 || device == 0 || queue == 0 { return 2; }
     if let Ok(mut slot) = EXTERNAL.lock() {
-        *slot = Some((instance as u64, phys as u64, device as u64, queue as u64, qfam.max(0) as u32));
+        *slot = Some((instance as u64, phys as u64, device as u64, queue as u64,
+            qfam.max(0) as u32, rt_verified != 0));
     }
     1
 }
@@ -1836,7 +1986,8 @@ pub extern "system" fn Java_actrt_NativeBridge_createBuffer(
             let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER
                 | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
             if gpu.as_loader.is_some() {
-                usage |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+                usage |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+                    | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
             }
             // DEVICE_LOCAL：加速结构的构建输入必须位于设备本地内存。
             // 之前用 HOST_VISIBLE（可映射）内存，Adreno 上 BLAS 会"构建成功但内容为空"，
@@ -2172,27 +2323,51 @@ pub extern "system" fn Java_actrt_NativeBridge_buildBlas(
             // 统一走索引三角形路径。
             let tris = (vertex_count / 3) as u64;
             let idx_bytes = tris * 3 * 4;
+            // 索引缓冲同样必须带 BUILD_INPUT_READ_ONLY_KHR；用设备本地内存 + 暂存上传，
+            // 不依赖 HOST_VISIBLE 作为 BLAS 构建输入（部分驱动会因此得到空几何）。
             let (ibuf, imem) = match gpu.buffer(idx_bytes,
-                vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
-                    | vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT) {
+                vk::BufferUsageFlags::INDEX_BUFFER
+                    | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
+                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+                    | vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL) {
                 Ok(v) => v, Err(_) => return 3,
             };
-            {
-                let ptr = gpu.device.map_memory(imem, 0, idx_bytes, vk::MemoryMapFlags::empty());
-                match ptr {
-                    Ok(p) => {
-                        let out = std::slice::from_raw_parts_mut(p as *mut u32, (tris * 3) as usize);
-                        for (i, slot) in out.iter_mut().enumerate() { *slot = i as u32; }
-                        gpu.device.unmap_memory(imem);
-                    }
-                    Err(e) => {
-                        note_check(&format!("BLAS 索引缓冲映射失败: {:?}", e));
-                        gpu.device.destroy_buffer(ibuf, None);
-                        gpu.device.free_memory(imem, None);
-                        return 4;
-                    }
+            let (istage, istage_mem) = match gpu.buffer(idx_bytes,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT) {
+                Ok(v) => v,
+                Err(_) => {
+                    gpu.device.destroy_buffer(ibuf, None);
+                    gpu.device.free_memory(imem, None);
+                    return 3;
                 }
+            };
+            match gpu.device.map_memory(istage_mem, 0, idx_bytes, vk::MemoryMapFlags::empty()) {
+                Ok(p) => {
+                    let out = std::slice::from_raw_parts_mut(p as *mut u32, (tris * 3) as usize);
+                    for (i, slot) in out.iter_mut().enumerate() { *slot = i as u32; }
+                    gpu.device.unmap_memory(istage_mem);
+                }
+                Err(e) => {
+                    note_check(&format!("BLAS 索引暂存映射失败: {:?}", e));
+                    gpu.device.destroy_buffer(istage, None);
+                    gpu.device.free_memory(istage_mem, None);
+                    gpu.device.destroy_buffer(ibuf, None);
+                    gpu.device.free_memory(imem, None);
+                    return 4;
+                }
+            }
+            let copy_rc = gpu.submit_now(|cb| {
+                gpu.device.cmd_copy_buffer(cb, istage, ibuf,
+                    &[vk::BufferCopy::default().size(idx_bytes)]);
+            });
+            gpu.device.destroy_buffer(istage, None);
+            gpu.device.free_memory(istage_mem, None);
+            if copy_rc.is_err() {
+                gpu.device.destroy_buffer(ibuf, None);
+                gpu.device.free_memory(imem, None);
+                return 4;
             }
             let iaddr = gpu.device.get_buffer_device_address(
                 &vk::BufferDeviceAddressInfo::default().buffer(ibuf));
@@ -2238,7 +2413,8 @@ pub extern "system" fn Java_actrt_NativeBridge_buildBlas(
                     return 3;
                 }
             };
-            let (sb, sm) = match gpu.buffer(sizes.build_scratch_size,
+            let scratch_align = gpu.as_scratch_align.max(1);
+            let (sb, sm) = match gpu.buffer(sizes.build_scratch_size + scratch_align,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL) {
                 Ok(v) => v,
@@ -2249,8 +2425,9 @@ pub extern "system" fn Java_actrt_NativeBridge_buildBlas(
                     return 3;
                 }
             };
-            let scratch = gpu.device.get_buffer_device_address(
+            let scratch_base = gpu.device.get_buffer_device_address(
                 &vk::BufferDeviceAddressInfo::default().buffer(sb));
+            let scratch = align_up(scratch_base, scratch_align);
             let bi = build.dst_acceleration_structure(accel)
                 .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch });
             let range = [vk::AccelerationStructureBuildRangeInfoKHR::default()
@@ -2276,10 +2453,9 @@ pub extern "system" fn Java_actrt_NativeBridge_buildBlas(
                 id, sizes.acceleration_structure_size, vertex_count, vaddr, iaddr, addr));
             gpu.accel_top.insert(id as u32, false);
             if let Some((oa, ob, om, _)) = gpu.accels.remove(&(id as u32)) {
-                loader.destroy_acceleration_structure(oa, None);
-                gpu.device.destroy_buffer(ob, None);
-                gpu.device.free_memory(om, None);
-                gpu.destroyed += 3;
+                // 旧 BLAS 可能仍被当前 TLAS 引用：先放进 retired 列表；
+                // 等新的 BLAS 建好、TLAS 也重建成功后，由 flushRetired 等待 GPU 空闲再销毁。
+                gpu.retired_accels.push((oa, ob, om));
             }
             gpu.accels.insert(id as u32, (accel, ab, am, addr));
             gpu.created += 3;
@@ -2395,7 +2571,8 @@ pub extern "system" fn Java_actrt_NativeBridge_buildTlas(
                     return 3;
                 }
             };
-            let (sb, sm) = match gpu.buffer(sizes.build_scratch_size,
+            let scratch_align = gpu.as_scratch_align.max(1);
+            let (sb, sm) = match gpu.buffer(sizes.build_scratch_size + scratch_align,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL) {
                 Ok(v) => v,
@@ -2405,8 +2582,9 @@ pub extern "system" fn Java_actrt_NativeBridge_buildTlas(
                     return 3;
                 }
             };
-            let scratch = gpu.device.get_buffer_device_address(
+            let scratch_base = gpu.device.get_buffer_device_address(
                 &vk::BufferDeviceAddressInfo::default().buffer(sb));
+            let scratch = align_up(scratch_base, scratch_align);
             let bi = build.dst_acceleration_structure(accel)
                 .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch });
             let range = [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(prim[0])];

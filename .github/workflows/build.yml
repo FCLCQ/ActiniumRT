@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 jobs:
-  native:
+  build:
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -16,8 +16,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
-      - name: 安装 glslang
-        run: sudo apt-get update && sudo apt-get install -y glslang-tools
+      - name: 安装 JDK 25（Gradle 与 Java 编译）
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: 安装 glslang / binutils
+        run: sudo apt-get update && sudo apt-get install -y glslang-tools binutils
       - name: 编译着色器与原生库
         run: |
           # .comp → foo.spv；.vert/.frag → foo.vert.spv / foo.frag.spv（合成管线用）
@@ -35,6 +40,14 @@ jobs:
           cargo build --release -p actrt-native --target aarch64-linux-android
           mkdir -p ../src/main/resources/assets/actrt/native/arm64-v8a
           cp target/aarch64-linux-android/release/libactrt.so ../src/main/resources/assets/actrt/native/arm64-v8a/
+      - name: 构建 Java 模组（含刚构建的原生库）
+        run: |
+          chmod +x gradlew
+          ./gradlew build --no-daemon
+      - name: JNI / 着色器契约检查
+        run: |
+          python3 scripts/check-jni.py --verbose
+          python3 scripts/check-shader-layout.py
       - name: 回写原生库
         run: |
           git config user.name "ci-bot"

@@ -5,15 +5,15 @@
 ## 1. 编译门禁
 
 - `cargo check --workspace`（native/Cargo.toml），CI 已跑
-- `./gradlew build`（JDK 25 + JDK 8 toolchain）
-- 着色器：`glslangValidator -V --target-env vulkan1.2`，CI 已跑
-- 改动涉及原生库 → 必须等 CI 回写 `.so`，再拉回重新 `gradlew build`
+- `./gradlew build`（JDK 25；26.4.1 分支不需要 JDK 8）
+- 着色器：`glslangValidator -V --target-env vulkan1.2` 编译全部 `*.comp`、`*.vert`、`*.frag`，CI 已跑
+- 改动涉及原生库 → CI 会先构建 Java/检查、再回写 `.so`；本地验证前先拉回 `.so` 重新 `./gradlew build`
 
 ## 2. 契约检查
 
-- `python3 scripts/check-jni.py`：Java `native` 声明 ↔ `.so` 导出符号
+- `python3 scripts/check-jni.py`：Java `native` 声明（`src/main/java/actrt/NativeBridge.java`）↔ `.so` 导出符号
   **注意：它只比对符号名，不比对参数个数与类型——新增/修改参数必须手动核对**
-- `python3 scripts/check-shader-layout.py`：着色器绑定布局与描述符约定
+- `python3 scripts/check-shader-layout.py`：检查**全部**着色器（含 `world_effect.comp`、`debug_probe.comp`、`shadow_probe.comp`、`compose.frag`）的绑定与推送常量
 - 改了 JNI 签名或着色器 → 两项都跑
 
 ## 3. 静态检查
@@ -25,14 +25,13 @@
 ## 4. 运行期断言
 
 - `note_check()` / `checkLog()`：状态机违规计数，`/actrt fw` 输出 `checks=`
-- 能力门禁：缺扩展/特性自动降级，不崩
+- 能力门禁（严格）：必须同时验证物理设备扩展/BDA/AS/RQ 特性与 Renderpearl 实际 `enabledFeatures`；不满足时 `init` 返回 9 并给出 `initError()`，禁止进入光追渲染状态，也禁止软件回退
 - 帧状态机：`frame_open`、`pending`、`frame_passes` 边界都要考虑“0 通道”“上一帧未完成”等情况
 
 ## 5. 数值探针（必须有读数，不看“看起来对”）
 
-- `/actrt fw`：框架自检（缓冲、纹理、BLAS/TLAS、帧、泄漏）
-- `/actrt shadow run`：光追探针（命中/遮挡/距离）
-- 26.4 线：`actrt-game.txt`、`actrt-depth.txt`、`actrt-device.txt`
+- 26.4.1 线是自动探针：`actrt-game.txt`（initRc/rtReady/initError/设备自检）、`actrt-depth.txt`、`actrt-device.txt`，以及日志里的 `[actrt]` 行
+- 1.12.2 旧分支仍是 `/actrt fw`、`/actrt shadow run`
 - 每次安装新 build 前删除旧的结果文件，避免读到陈旧数据
 
 ## 6. 回归清单（每修一个根因就留一条）
@@ -47,6 +46,11 @@
 | 6 | `glGetTexImage(FloatBuffer)` 不存在（GLSM 只有 ByteBuffer/IntBuffer） | 用 GLSM 支持的重载 |
 | 7 | 异步回读复用命令缓冲导致 GPU 挂起 | 每槽独立命令缓冲 + 每帧 reset |
 | 8 | 时间戳查询池未重置 / 读回槽位取错 | 按槽重置查询池范围；槽位显式传入 |
+| 9 | 借用游戏设备时把 `has_as/has_rq` 写死为 true，没有核对物理设备/已启用特性 | Java 校验 `VulkanDevice.enabledFeatures.contains(requiredSet)`，原生校验物理设备扩展/特性；不满足返回 RT 错误码 9，不进入光追 |
+| 10 | FeatureSet 只注入了 AS/RQ 扩展，没启用 BDA 特性 | 通过 `VK12_FEATURES_STRUCT` 的 `bufferDeviceAddress` 与 `VK_KHR_buffer_device_address` 扩展一起注入；用 enabledFeatures 核对 |
+| 11 | 顶点/索引缓冲缺 `ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR`；索引用 HOST_VISIBLE 当输入；scratch 地址未对齐 | 两种缓冲都加 build input usage；索引也走设备本地 + 暂存；scratch 按 `minAccelerationStructureScratchOffsetAlignment` 对齐 |
+| 12 | 替换 BLAS 时立即销毁，旧 TLAS 仍引用旧 BLAS | 旧 BLAS 进入 retired 队列，新 TLAS 构建成功后再 `flushRetired()`（内部等待 GPU 空闲）销毁 |
+| 13 | 没有 TLAS 时回退体素 DDA（伪装成光追结果） | 删除体素 DDA/形状表与 VoxelWorld；TLAS 未就绪时 EffectRunner 停止效果并明确报告原因 |
 
 ## 提交前清单
 

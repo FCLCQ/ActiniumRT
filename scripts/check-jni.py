@@ -16,8 +16,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 # （Java 类文件, 相对仓库根目录的原生库）
+# 26.4.1-Fabric 分支：Java 源码在 src/main/java/actrt，不是 1.12.2 的 src/framework/java。
 PAIRS = [
-    ("src/framework/java/actrt/NativeBridge.java",
+    ("src/main/java/actrt/NativeBridge.java",
      "src/main/resources/assets/actrt/native/arm64-v8a/libactrt.so"),
 ]
 
