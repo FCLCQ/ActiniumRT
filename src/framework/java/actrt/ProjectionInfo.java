@@ -22,6 +22,9 @@ public final class ProjectionInfo {
     private static volatile float capturedPartial = Float.NaN;
     /** 上一帧相机矩阵来源，供渲染器记录诊断。 */
     private static volatile String cameraPath = "?";
+    /** ActiveRenderInfo 的两个相机矩阵字段（运行时可能是 MCP 名或 SRG 名）。 */
+    private static boolean ariTried, ariOk;
+    private static java.lang.reflect.Field ariModelview, ariProjection;
 
     private ProjectionInfo() {}
 
@@ -91,6 +94,55 @@ public final class ProjectionInfo {
             // 再做 pitch/yaw 与平移。1.12.2 走路时原版会对 modelview 施加最高 5° 的
             // bobbing 旋转和 0.5 格平移；忽略它会让深度重建的世界坐标整体歪掉，
             // 阴影在移动时出现大块错位/横纹、停下才恢复。
+            // 首选：原版 ActiveRenderInfo 在 setupCameraTransform 之后立刻拷贝的 MODELVIEW/PROJECTION。
+            // 它正是世界渲染使用的相机矩阵（包含 bobbing、hurt、roll 和实际 FOV），
+            // 又不包含后续绘制留下的临时变换。世界坐标 = 相机相对坐标 + 相机（脚）位置，
+            // 所以世界视图 = ModelView * Translate(-feet)。
+            try {
+                if (!ariTried) {
+                    ariTried = true;
+                    try {
+                        Class<?> c = Class.forName("net.minecraft.client.renderer.ActiveRenderInfo");
+                        for (String n : new String[]{"MODELVIEW", "field_178812_b"}) {
+                            try {
+                                java.lang.reflect.Field f = c.getDeclaredField(n);
+                                f.setAccessible(true);
+                                if (f.get(null) instanceof FloatBuffer) { ariModelview = f; break; }
+                            } catch (Throwable ignored) {}
+                        }
+                        for (String n : new String[]{"PROJECTION", "field_178813_c"}) {
+                            try {
+                                java.lang.reflect.Field f = c.getDeclaredField(n);
+                                f.setAccessible(true);
+                                if (f.get(null) instanceof FloatBuffer) { ariProjection = f; break; }
+                            } catch (Throwable ignored) {}
+                        }
+                        ariOk = ariModelview != null && ariProjection != null;
+                    } catch (Throwable ignored) { ariOk = false; }
+                }
+                if (ariOk) {
+                    float[] mvArr = new float[16], prArr = new float[16];
+                    FloatBuffer mb = ((FloatBuffer) ariModelview.get(null)).duplicate();
+                    mb.position(0); mb.get(mvArr);
+                    FloatBuffer pb = ((FloatBuffer) ariProjection.get(null)).duplicate();
+                    pb.position(0); pb.get(prArr);
+                    Matrix4f view = new Matrix4f().set(mvArr);
+                    float feetX = (float) (cam.prevPosX + (cam.posX - cam.prevPosX) * usePartial);
+                    float feetY = (float) (cam.prevPosY + (cam.posY - cam.prevPosY) * usePartial);
+                    float feetZ = (float) (cam.prevPosZ + (cam.posZ - cam.prevPosZ) * usePartial);
+                    view.translate(-feetX, -feetY, -feetZ);
+                    Matrix4f proj = new Matrix4f().set(prArr);
+                    Matrix4f vp = proj.mul(view);
+                    if (Math.abs(vp.determinant()) >= 1e-12f) {
+                        vp.invert();
+                        float[] result = new float[16];
+                        vp.get(result);
+                        cameraPath = "active-render-info bobView=" + mc.gameSettings.viewBobbing
+                                + " partial=" + usePartial;
+                        return result;
+                    }
+                }
+            } catch (Throwable ignored) {}
             try {
                 Matrix4f view = new Matrix4f();
                 if (mc.gameSettings.viewBobbing && cam instanceof EntityPlayer) {

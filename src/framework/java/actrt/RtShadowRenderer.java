@@ -162,8 +162,8 @@ public final class RtShadowRenderer {
         ShadowComposite.draw();
         if (!loggedEnabled) {
             loggedEnabled = true;
-            FrameworkMod.LOG.info("[actrt] 光线追踪阴影已启用 分辨率={}x{} 路径=硬件光追(TLAS+ray_query)",
-                    w, h);
+            FrameworkMod.LOG.info("[actrt] 光线追踪阴影已启用 分辨率={}x{} 路径=硬件光追(TLAS+ray_query) 相机={}",
+                    w, h, ProjectionInfo.cameraPath());
         }
     }
 
