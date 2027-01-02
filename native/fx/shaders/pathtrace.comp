@@ -126,8 +126,8 @@ void main() {
     if (p.x >= sz.x || p.y >= sz.y) return;
 
     vec4 raster = texelFetch(texs[0], p, 0);
-    // 没有主深度/太阳在地平线下时完全沿用光栅画面，不做替换。
-    if (pc.depthValid == 0) { o.outColor[p.y * sz.x + p.x] = raster; return; }
+    // 26.4 的主深度是以外部纹理（texs[1] / binding 1）直接绑定的，CPU 深度上传路径为空，
+    // 所以不能用 PC.depthValid 判断深度是否可用；天空/无深度由 d 与 SKY_DEPTH 比较兜底。
     float d = texelFetch(texs[1], p, 0).r;
     vec3 sun = normalize(pc.sunDir.xyz);
     if (d <= SKY_DEPTH || sun.y <= 0.02) { o.outColor[p.y * sz.x + p.x] = raster; return; }
