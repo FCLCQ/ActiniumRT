@@ -161,7 +161,12 @@ void main() {
     float tol = max(0.35, rasterDist * 0.02);
     bool glassPassed = gInst >= 0 && tGlass < t - 0.02;
     bool match = abs(t - rasterDist) <= tol;
-    if (glassPassed && rasterDist <= t + tol && rasterDist >= t - 4.0) match = true;
+    if (glassPassed) {
+        // 光栅深度可能停在玻璃表面（玻璃写深度）也可能停在后方的实体面；两种都算匹配。
+        // 之前用 t-4 的固定距离窗口，会在远处形成一圈“只有近处玻璃被材质化”的边界。
+        float tolG = max(0.35, tGlass * 0.02);
+        if (abs(rasterDist - tGlass) <= tolG) match = true;
+    }
     if (!match) { o.outColor[p.y * sz.x + p.x] = raster; return; }
 
     int slot = int(rh.hdr[inst]);
