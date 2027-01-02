@@ -40,6 +40,7 @@ const int TEX_WORDS = 1024;
 struct Surf {
     vec4 color;      // RGB = 基础色，A = alpha
     vec3 tint;       // QuadInstance 染色（草地/树叶等）
+    vec3 normal;     // 几何法线（世界朝向）
     vec2 uv;
     int texId;
 };
@@ -55,6 +56,13 @@ Surf fetchSurf(int inst, int prim, vec2 bc) {
     int slot = int(rh.hdr[inst]);
     int base = slot * AUX_SLOT_WORDS + prim * 24;
     float w0 = 1.0 - bc.x - bc.y;
+    vec3 n0 = vec3(uintBitsToFloat(ra.aux[base + 3]), uintBitsToFloat(ra.aux[base + 4]),
+                   uintBitsToFloat(ra.aux[base + 5]));
+    vec3 n1 = vec3(uintBitsToFloat(ra.aux[base + 11]), uintBitsToFloat(ra.aux[base + 12]),
+                   uintBitsToFloat(ra.aux[base + 13]));
+    vec3 n2 = vec3(uintBitsToFloat(ra.aux[base + 19]), uintBitsToFloat(ra.aux[base + 20]),
+                   uintBitsToFloat(ra.aux[base + 21]));
+    s.normal = normalize(n0 * w0 + n1 * bc.x + n2 * bc.y);
     s.uv.x = uintBitsToFloat(ra.aux[base + 0]) * w0
            + uintBitsToFloat(ra.aux[base + 8]) * bc.x
            + uintBitsToFloat(ra.aux[base + 16]) * bc.y;
@@ -92,6 +100,9 @@ vec3 primaryTransmission(vec3 origin, vec3 dir, float limit) {
         int prim = int(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
         vec2 bc = rayQueryGetIntersectionBarycentricsEXT(rq, false);
         Surf s = fetchSurf(inst, prim, bc);
+        // 一个玻璃方块在视线/太阳射线上会穿过进入面和退出面；只统计进入面，
+        // 否则方块厚度会被重复乘两次，叠几层后阴影直接变黑。
+        if (dot(s.normal, dir) > 0.0) continue;
         float a = s.color.a;
         if (a <= 0.01) continue;
         if (a >= 0.99) { trans = vec3(0.0); break; }
@@ -111,6 +122,9 @@ vec3 sunTransmission(vec3 origin, vec3 dir) {
         int prim = int(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
         vec2 bc = rayQueryGetIntersectionBarycentricsEXT(rq, false);
         Surf s = fetchSurf(inst, prim, bc);
+        // 一个玻璃方块在视线/太阳射线上会穿过进入面和退出面；只统计进入面，
+        // 否则方块厚度会被重复乘两次，叠几层后阴影直接变黑。
+        if (dot(s.normal, dir) > 0.0) continue;
         float a = s.color.a;
         if (a <= 0.01) continue;
         if (a >= 0.99) { trans = vec3(0.0); break; }
@@ -125,8 +139,7 @@ void main() {
     if (p.x >= sz.x || p.y >= sz.y) return;
 
     vec4 raster = texelFetch(texs[0], p, 0);
-    // 26.4 的主深度是以外部纹理（texs[1] / binding 1）直接绑定的，CPU 深度上传路径为空，
-    // 所以不能用 PC.depthValid 判断深度是否可用；天空/无深度由 d 与 SKY_DEPTH 比较兜底。
+    // 没有主深度/太阳在地平线下时完全沿用光栅画面，不做替换。
     float d = texelFetch(texs[1], p, 0).r;
     vec3 sun = normalize(pc.sunDir.xyz);
     if (d <= SKY_DEPTH || sun.y <= 0.02) { o.outColor[p.y * sz.x + p.x] = raster; return; }
