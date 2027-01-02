@@ -7,7 +7,8 @@
 //   应用光追阴影/透射/玻璃本体；实体、方块实体、手、天空等仍然沿用光栅颜色。
 // - 阴影射线到太阳：不透明像素挡住；半透明像素按纹理颜色/alpha 累计 RGB 透射率并继续穿；
 //   所以染色玻璃能在受光面投出带颜色的光，而不是黑块或透明。
-// - 玻璃本体：屏幕空间折射采样 + Fresnel 环境反射 + 太阳高光 + 玻璃本色过滤。
+// - 玻璃本体：屏幕空间折射采样 + Fresnel 环境反射 + 太阳高光 + 玻璃本色过滤；
+//   玻璃后方是天空或超出 TLAS 窗口时同样着色，不再突然回退原版。
 //
 // 纹理表由 WorldGeometry 烘焙成 32x32 RGBA8，追加在 aux 顶点缓冲尾部
 // （aux[AUX_TEX_BASE + texId*1024 + y*32 + x] = r|g<<8|b<<16|a<<24）。
@@ -109,6 +110,37 @@ vec3 sunTransmission(vec3 origin, vec3 dir) {
     return trans;
 }
 
+// 玻璃本体着色：屏幕空间折射采样、Fresnel 环境反射、太阳高光、玻璃本色过滤。
+// factor 是玻璃后方实体面的光追阴影/透射系数；没有不透明命中（天空/超出 TLAS 窗口）时传 1。
+vec3 shadeGlass(Surf gs, vec3 dir, vec3 sun, vec3 cam, float tGlass, float factor, vec3 fallback, ivec2 sz) {
+    vec3 gn = gs.normal;
+    if (dot(gn, dir) > 0.0) gn = -gn;
+    vec3 gPos = cam + dir * tGlass;
+    vec3 refrDir = refract(dir, gn, 1.0 / 1.5);
+    if (dot(refrDir, refrDir) < 0.01) refrDir = dir;
+    mat4 vp = inverse(pc.invViewProj);
+    vec4 gc = vp * vec4(gPos + refrDir * 0.28, 1.0);
+    vec3 bg = fallback * factor;
+    if (gc.w > 1.0e-4) {
+        vec2 rn = gc.xy / gc.w * 0.5 + 0.5;
+        ivec2 rp = clamp(ivec2(rn * vec2(sz)), ivec2(0), sz - ivec2(1));
+        bg = texelFetch(texs[0], rp, 0).rgb * factor;
+    }
+    // 折射采样可能落到玻璃范围外（比如白地面），不染色会发白；用玻璃本色再过滤一次。
+    bg *= mix(vec3(1.0), gs.color.rgb, 0.65);
+    float ndv = clamp(dot(gn, -dir), 0.0, 1.0);
+    float fres = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
+    vec3 reflDir = reflect(dir, gn);
+    vec3 envCol = mix(vec3(0.20, 0.25, 0.32), vec3(0.78, 0.86, 1.0),
+                      clamp(reflDir.y * 0.5 + 0.5, 0.0, 1.0));
+    vec3 h = normalize(sun - dir);
+    float spec = pow(max(dot(gn, h), 0.0), 128.0) * max(dot(gn, sun), 0.0);
+    return bg
+            + gs.color.rgb * (gs.color.a * 0.15)
+            + envCol * (fres * 0.22)
+            + vec3(1.0, 0.96, 0.88) * (spec * 0.55);
+}
+
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     ivec2 sz = pc.size.xy;
@@ -146,7 +178,14 @@ void main() {
         }
     }
     if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
-        o.outColor[p.y * sz.x + p.x] = raster;
+        // 玻璃后面是天空，或后方地面超出 TLAS 窗口（光栅深度仍可能停在玻璃上）。
+        // 这里不能直接回退原版，否则玻璃本体着色会在某个距离突然消失、形成一圈范围。
+        vec3 out0 = raster.rgb;
+        if (gInst >= 0) {
+            Surf gs = fetchSurf(gInst, gPrim, gBc);
+            out0 = shadeGlass(gs, dir, sun, cam, tGlass, 1.0, raster.rgb, sz);
+        }
+        o.outColor[p.y * sz.x + p.x] = vec4(min(out0, vec3(1.0)), 1.0);
         return;
     }
 
@@ -200,37 +239,10 @@ void main() {
         vec3 hue = trans / peak;
         outCol += hue * (loss * 0.14);
     }
-    // 玻璃本体：主射线先碰到一块染色玻璃时，用玻璃法线做屏幕空间折射采样、Fresnel 环境反射、
-    // 太阳高光和独立玻璃色；背景仍乘上面计算出的光追阴影/透射系数。
+    // 玻璃本体：主射线先碰到一块染色玻璃时，调用统一的玻璃着色函数。
     if (glassPassed) {
         Surf gs = fetchSurf(gInst, gPrim, gBc);
-        vec3 gn = gs.normal;
-        if (dot(gn, dir) > 0.0) gn = -gn;
-        vec3 gPos = cam + dir * tGlass;
-        vec3 refrDir = refract(dir, gn, 1.0 / 1.5);
-        if (dot(refrDir, refrDir) < 0.01) refrDir = dir;
-        mat4 vp = inverse(pc.invViewProj);
-        vec4 gc = vp * vec4(gPos + refrDir * 0.28, 1.0);
-        vec3 bg = raster.rgb * factor;
-        if (gc.w > 1.0e-4) {
-            vec2 rn = gc.xy / gc.w * 0.5 + 0.5;
-            ivec2 rp = clamp(ivec2(rn * vec2(sz)), ivec2(0), sz - ivec2(1));
-            bg = texelFetch(texs[0], rp, 0).rgb * factor;
-        }
-        // 折射采样可能落到玻璃范围外（比如白地面），不染色会发白；用玻璃本色再过滤一次。
-        bg *= mix(vec3(1.0), gs.color.rgb, 0.65);
-        float ndv = clamp(dot(gn, -dir), 0.0, 1.0);
-        float fres = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
-        vec3 reflDir = reflect(dir, gn);
-        vec3 envCol = mix(vec3(0.20, 0.25, 0.32), vec3(0.78, 0.86, 1.0),
-                          clamp(reflDir.y * 0.5 + 0.5, 0.0, 1.0));
-        vec3 h = normalize(sun - dir);
-        float spec = pow(max(dot(gn, h), 0.0), 128.0) * max(dot(gn, sun), 0.0);
-        vec3 glassOut = bg
-                + gs.color.rgb * (gs.color.a * 0.15)
-                + envCol * (fres * 0.22)
-                + vec3(1.0, 0.96, 0.88) * (spec * 0.55);
-        outCol = glassOut;
+        outCol = shadeGlass(gs, dir, sun, cam, tGlass, factor, raster.rgb, sz);
     }
     // 以原版光栅颜色为基底，只乘光追阴影/透射系数：未遮挡像素与光栅完全一致，
     // 避免自建光照模型造成整体明暗/颜色偏差。
