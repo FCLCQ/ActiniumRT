@@ -38,7 +38,7 @@ const int   HDR_MAT_TABLE = 128;
 const int   HDR_MAT_STRIDE = 4;
 const int   HDR_MAT_MASK = 1152;   // 128 + 256*4
 const int   MASK_WORDS = 32;
-const int   AUX_SLOT_WORDS = 98304; // 16384 顶点 * 6 字 (u,v,mat,nx,ny,nz)
+const int   AUX_SLOT_WORDS = 131072; // 16384 顶点 * 8 字 (u,v,mat,nx,ny,nz,tex,tint)
 
 vec3 worldFromDepth(ivec2 q, float d, ivec2 mainSize) {
     vec2 uv = (vec2(q) + 0.5) / vec2(mainSize);
@@ -64,16 +64,16 @@ bool traceShadowRT(vec3 startWorld, vec3 dir, float maxDist) {
         int prim = int(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
         vec2 bc = rayQueryGetIntersectionBarycentricsEXT(rq, false);
         int slot = int(rh.hdr[inst]);
-        int base = slot * AUX_SLOT_WORDS + prim * 18; // 每个三角形 3 顶点 * 6 字
+        int base = slot * AUX_SLOT_WORDS + prim * 24; // 每个三角形 3 顶点 * 8 字
         uint mat = ra.aux[base + 2];
         if (mat == 0u) return true; // 不透明材质，无需纹理测试
         float w0 = 1.0 - bc.x - bc.y;
         float u = uintBitsToFloat(ra.aux[base + 0]) * w0
-                + uintBitsToFloat(ra.aux[base + 6]) * bc.x
-                + uintBitsToFloat(ra.aux[base + 12]) * bc.y;
+                + uintBitsToFloat(ra.aux[base + 8]) * bc.x
+                + uintBitsToFloat(ra.aux[base + 16]) * bc.y;
         float v = uintBitsToFloat(ra.aux[base + 1]) * w0
-                + uintBitsToFloat(ra.aux[base + 7]) * bc.x
-                + uintBitsToFloat(ra.aux[base + 13]) * bc.y;
+                + uintBitsToFloat(ra.aux[base + 9]) * bc.x
+                + uintBitsToFloat(ra.aux[base + 17]) * bc.y;
         int mw = int(rh.hdr[HDR_MAT_TABLE + int(mat) * HDR_MAT_STRIDE]);
         int mh = int(rh.hdr[HDR_MAT_TABLE + int(mat) * HDR_MAT_STRIDE + 1]);
         if (mw <= 0 || mh <= 0) return true;

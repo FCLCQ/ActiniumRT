@@ -1,104 +1,195 @@
 #version 460 core
-// M1：全屏硬件主射线。
-// 每个像素从相机发射主射线，ray_query 查询 TLAS（非不透明几何 + alpha 裁剪），
-// 输出最近命中表面的世界法线（RGB = n*0.5+0.5）与命中标志（A=1；未命中背景为深色）。
-// 这是路径追踪阶段的第一步：M2 会在同一主射线结果上接材质、直接光与遮挡。
+// M2a：全屏主射线 + 纹理材质 + 太阳直接光 + 透明玻璃 RGB 透射（混合模式）。
+//
+// - 主射线（相机 -> 屏幕像素）用 ray_query 查真实方块模型 TLAS；不透明/镂空像素确认命中，
+//   半透明染色玻璃不阻挡主射线，而是单独用一条贴近射线的辅助 ray 累计透射色。
+// - 把主射线命中距离与光栅深度比较：只有命中位置和光栅表面一致（或仅隔着染色玻璃）时才
+//   用光追结果替换该像素（贴图 * 直接光）；实体、方块实体、手、天空等仍然沿用光栅颜色。
+//   这样 M2a 在还没有实体/方块实体光追几何时不会把它们抹掉。
+// - 阴影射线到太阳：不透明像素挡住；半透明像素按纹理颜色/alpha 累计 RGB 透射率并继续穿；
+//   所以染色玻璃能在受光面投出带颜色的光，而不是黑块或透明。
+//
+// 纹理表由 WorldGeometry 烘焙成 32x32 RGBA8，追加在 aux 顶点缓冲尾部
+// （aux[AUX_TEX_BASE + texId*1024 + y*32 + x] = r|g<<8|b<<16|a<<24）。
 #extension GL_EXT_ray_query : require
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(binding = 0) buffer OutBuf { vec4 outColor[]; } o;
+layout(binding = 1) uniform sampler2D texs[4];              // 0 = 光栅颜色，1 = 主深度（反向 Z）
 layout(binding = 2) uniform accelerationStructureEXT scene;
 layout(binding = 5) readonly buffer RtHeader { uint hdr[]; } rh;
 layout(binding = 6) readonly buffer RtAux { uint aux[]; } ra;
 
 layout(push_constant) uniform PC {
-    ivec4 size;       // xy = 输出分辨率（全屏时 = 主目标分辨率）；zw = 主目标分辨率
+    ivec4 size;
     float time;
     int depthValid;
     int depthW;
     int depthH;
-    vec4 sunDir;      // xyz = 指向太阳的世界方向
-    mat4 invViewProj; // 世界坐标 = invViewProj * (ndc, 1)
-    vec4 camPos;      // xyz = 相机世界坐标
+    vec4 sunDir;
+    mat4 invViewProj;
+    vec4 camPos;
 } pc;
 
-const int HDR_MAT_TABLE = 128;
-const int HDR_MAT_STRIDE = 4;
-const int HDR_MAT_MASK = 1152;
-const int MASK_WORDS = 32;
-const int AUX_SLOT_WORDS = 98304; // 16384 顶点 * 6 字 (u,v,mat,nx,ny,nz)
+const float SKY_DEPTH = 2e-4;       // 反向 Z：0=天空，远平面约 5e-5
+const float RAY_MAX = 48.0;
+const int AUX_SLOT_WORDS = 131072;  // 16384 顶点 * 8 字
+const int AUX_TEX_BASE = 12582912;  // 96 段 * 131072 字
+const int TEX_SIZE = 32;
+const int TEX_WORDS = 1024;
+
+struct Surf {
+    vec4 color;      // RGB = 基础色，A = alpha
+    vec3 tint;       // QuadInstance 染色（草地/树叶等）
+    vec2 uv;
+    int texId;
+};
 
 vec3 worldFromNdc(vec2 ndc, float z) {
     vec4 wp = pc.invViewProj * vec4(ndc, z, 1.0);
     return wp.xyz / wp.w;
 }
 
-// 与 world_effect.comp 相同的 alpha 裁剪：返回该候选三角形是否有不透明像素命中。
-bool triangleAlphaOpaque(int inst, int prim, vec2 bc) {
+// 取候选三角形在重心坐标处的 UV、纹理号和颜色（alpha 用于裁剪/透射）。
+Surf fetchSurf(int inst, int prim, vec2 bc) {
+    Surf s;
     int slot = int(rh.hdr[inst]);
-    int base = slot * AUX_SLOT_WORDS + prim * 18; // 3 顶点 * 6 字
-    uint mat = ra.aux[base + 2];
-    if (mat == 0u) return true;
+    int base = slot * AUX_SLOT_WORDS + prim * 24;
     float w0 = 1.0 - bc.x - bc.y;
-    float u = uintBitsToFloat(ra.aux[base + 0]) * w0
-            + uintBitsToFloat(ra.aux[base + 6]) * bc.x
-            + uintBitsToFloat(ra.aux[base + 12]) * bc.y;
-    float v = uintBitsToFloat(ra.aux[base + 1]) * w0
-            + uintBitsToFloat(ra.aux[base + 7]) * bc.x
-            + uintBitsToFloat(ra.aux[base + 13]) * bc.y;
-    int mw = int(rh.hdr[HDR_MAT_TABLE + int(mat) * HDR_MAT_STRIDE]);
-    int mh = int(rh.hdr[HDR_MAT_TABLE + int(mat) * HDR_MAT_STRIDE + 1]);
-    if (mw <= 0 || mh <= 0) return true;
-    int mx = clamp(int(u * float(mw)), 0, mw - 1);
-    int my = clamp(int(v * float(mh)), 0, mh - 1);
-    uint word = rh.hdr[HDR_MAT_MASK + int(mat) * MASK_WORDS + my];
-    return ((word >> mx) & 1u) != 0u;
+    s.uv.x = uintBitsToFloat(ra.aux[base + 0]) * w0
+           + uintBitsToFloat(ra.aux[base + 8]) * bc.x
+           + uintBitsToFloat(ra.aux[base + 16]) * bc.y;
+    s.uv.y = uintBitsToFloat(ra.aux[base + 1]) * w0
+           + uintBitsToFloat(ra.aux[base + 9]) * bc.x
+           + uintBitsToFloat(ra.aux[base + 17]) * bc.y;
+    s.texId = int(ra.aux[base + 6]);
+    s.tint = vec3(1.0);
+    uint tint = ra.aux[base + 7];
+    if ((tint >> 24) != 0u) {
+        s.tint = vec3(float((tint >> 16) & 255u), float((tint >> 8) & 255u), float(tint & 255u)) / 255.0;
+    }
+    if (s.texId <= 0) {
+        s.color = vec4(1.0);
+        return s;
+    }
+    ivec2 t = clamp(ivec2(s.uv * float(TEX_SIZE)), ivec2(0), ivec2(TEX_SIZE - 1));
+    uint w = ra.aux[AUX_TEX_BASE + s.texId * TEX_WORDS + t.y * TEX_SIZE + t.x];
+    s.color = vec4(float(w & 255u), float((w >> 8) & 255u), float((w >> 16) & 255u),
+                   float((w >> 24) & 255u)) / 255.0;
+    return s;
+}
+
+// 主射线需要“最近的不透明/镂空命中”：alpha>=0.99 的候选确认；半透明/全透明跳过，
+// 由前面的主射线遮挡判断（光栅深度比较）决定是否保留光栅里的玻璃外观。
+// 同时用第二组候选遍历（限制到最近不透明命中距离）累计主射线穿过的染色玻璃透射色。
+vec3 primaryTransmission(vec3 origin, vec3 dir, float limit) {
+    vec3 trans = vec3(1.0);
+    if (limit <= 0.01) return trans;
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, scene, 0, 0xFF, origin, 0.02, dir, limit - 0.02);
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+        int inst = int(rayQueryGetIntersectionInstanceIdEXT(rq, false));
+        int prim = int(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
+        vec2 bc = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+        Surf s = fetchSurf(inst, prim, bc);
+        float a = s.color.a;
+        if (a <= 0.01) continue;
+        if (a >= 0.99) { trans = vec3(0.0); break; }
+        trans *= s.color.rgb * (0.55 + 0.45 * a);
+    }
+    return trans;
+}
+
+// 从表面沿太阳方向追踪：不透明像素挡住；半透明像素累计 RGB 透射率并穿过。
+vec3 sunTransmission(vec3 origin, vec3 dir) {
+    vec3 trans = vec3(1.0);
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, scene, 0, 0xFF, origin, 0.02, dir, RAY_MAX);
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+        int inst = int(rayQueryGetIntersectionInstanceIdEXT(rq, false));
+        int prim = int(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
+        vec2 bc = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+        Surf s = fetchSurf(inst, prim, bc);
+        float a = s.color.a;
+        if (a <= 0.01) continue;
+        if (a >= 0.99) { trans = vec3(0.0); break; }
+        trans *= s.color.rgb * (0.55 + 0.45 * a);
+    }
+    return trans;
 }
 
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     ivec2 sz = pc.size.xy;
     if (p.x >= sz.x || p.y >= sz.y) return;
+
+    vec4 raster = texelFetch(texs[0], p, 0);
+    // 没有主深度/太阳在地平线下时完全沿用光栅画面，不做替换。
+    if (pc.depthValid == 0) { o.outColor[p.y * sz.x + p.x] = raster; return; }
+    float d = texelFetch(texs[1], p, 0).r;
+    vec3 sun = normalize(pc.sunDir.xyz);
+    if (d <= SKY_DEPTH || sun.y <= 0.02) { o.outColor[p.y * sz.x + p.x] = raster; return; }
+
     vec2 uv = (vec2(p) + 0.5) / vec2(sz);
     vec2 ndc = uv * 2.0 - 1.0;
-    // 游戏是反向 Z：z=1 是近平面，z=0 是远平面；相机的世界射线从近平面指向远平面。
-    vec3 pNear = worldFromNdc(ndc, 1.0);
-    vec3 pFar = worldFromNdc(ndc, 0.0);
-    vec3 origin = pNear;
-    vec3 dir = normalize(pFar - pNear);
+    vec3 cam = pc.camPos.xyz;
+    vec3 farPoint = worldFromNdc(ndc, 0.0);
+    vec3 dir = normalize(farPoint - cam);
 
+    // 主射线：只确认不透明/镂空命中（半透明玻璃不挡住主射线）。
     rayQueryEXT rq;
-    rayQueryInitializeEXT(rq, scene, 0, 0xFF, origin, 0.0, dir, 1.0e5);
+    rayQueryInitializeEXT(rq, scene, 0, 0xFF, cam, 0.02, dir, 1.0e5);
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
         int inst = int(rayQueryGetIntersectionInstanceIdEXT(rq, false));
         int prim = int(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
         vec2 bc = rayQueryGetIntersectionBarycentricsEXT(rq, false);
-        if (triangleAlphaOpaque(inst, prim, bc)) {
-            // 主射线需要最近命中：确认 alpha 通过的候选，让 ray query 继续找更近的。
-            rayQueryConfirmIntersectionEXT(rq);
-        }
+        Surf s = fetchSurf(inst, prim, bc);
+        if (s.color.a >= 0.99) rayQueryConfirmIntersectionEXT(rq);
     }
-
     if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
-        o.outColor[p.y * sz.x + p.x] = vec4(0.04, 0.05, 0.08, 0.0);
+        o.outColor[p.y * sz.x + p.x] = raster;
         return;
     }
 
     int inst = int(rayQueryGetIntersectionInstanceIdEXT(rq, true));
     int prim = int(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
     vec2 bc = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+    float t = rayQueryGetIntersectionTEXT(rq, true);
+    vec3 hitPos = cam + dir * t;
+
+    vec3 rasterPos = worldFromNdc(ndc, d);
+    float rasterDist = length(rasterPos - cam);
+    float tol = max(0.35, rasterDist * 0.02);
+    vec3 primaryTint = primaryTransmission(cam, dir, t);
+    bool glassPassed = distance(primaryTint, vec3(1.0)) > 0.002;
+    bool match = abs(t - rasterDist) <= tol;
+    if (glassPassed && rasterDist <= t + tol && rasterDist >= t - 4.0) match = true;
+    if (!match) { o.outColor[p.y * sz.x + p.x] = raster; return; }
+
     int slot = int(rh.hdr[inst]);
-    int base = slot * AUX_SLOT_WORDS + prim * 18;
+    int base = slot * AUX_SLOT_WORDS + prim * 24;
+    float w0 = 1.0 - bc.x - bc.y;
     vec3 n0 = vec3(uintBitsToFloat(ra.aux[base + 3]), uintBitsToFloat(ra.aux[base + 4]),
                    uintBitsToFloat(ra.aux[base + 5]));
-    vec3 n1 = vec3(uintBitsToFloat(ra.aux[base + 9]), uintBitsToFloat(ra.aux[base + 10]),
-                   uintBitsToFloat(ra.aux[base + 11]));
-    vec3 n2 = vec3(uintBitsToFloat(ra.aux[base + 15]), uintBitsToFloat(ra.aux[base + 16]),
-                   uintBitsToFloat(ra.aux[base + 17]));
-    float w0 = 1.0 - bc.x - bc.y;
+    vec3 n1 = vec3(uintBitsToFloat(ra.aux[base + 11]), uintBitsToFloat(ra.aux[base + 12]),
+                   uintBitsToFloat(ra.aux[base + 13]));
+    vec3 n2 = vec3(uintBitsToFloat(ra.aux[base + 19]), uintBitsToFloat(ra.aux[base + 20]),
+                   uintBitsToFloat(ra.aux[base + 21]));
     vec3 n = normalize(n0 * w0 + n1 * bc.x + n2 * bc.y);
-    // 主射线调试视图：法线朝向相机，可见面统一显示；M2 会按真实朝向计算光照。
     if (dot(n, dir) > 0.0) n = -n;
-    o.outColor[p.y * sz.x + p.x] = vec4(n * 0.5 + 0.5, 1.0);
+
+    Surf surf = fetchSurf(inst, prim, bc);
+    vec3 albedo = surf.color.rgb * surf.tint;
+    float ndl = max(dot(n, sun), 0.0);
+    vec3 trans = vec3(1.0);
+    if (ndl > 0.0) {
+        trans = sunTransmission(hitPos + n * 0.03, sun);
+    }
+    vec3 ambient = vec3(0.42, 0.46, 0.54);
+    vec3 sunCol = vec3(0.65, 0.60, 0.50);
+    vec3 lit = albedo * (ambient + sunCol * ndl * trans) * primaryTint;
+    o.outColor[p.y * sz.x + p.x] = vec4(lit, 1.0);
 }

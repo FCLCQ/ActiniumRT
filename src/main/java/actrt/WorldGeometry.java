@@ -1,5 +1,7 @@
 package actrt;
 
+import actrt.mixin.SpriteContentsAccessor;
+import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.blaze3d.vertex.QuadInstance;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -64,10 +66,16 @@ public final class WorldGeometry {
 
     // 每段几何/辅助顶点上限；一个段 16^3，正常远低于此（地面段约 1~2k 顶点）
     private static final int MAX_VERTS = 16384;
-    // 每个顶点 6 个 uint：u, v, 材质号, nx, ny, nz（法线为世界朝向的浮点位模式）
-    private static final int AUX_STRIDE = 6;
+    // 每个顶点 8 个 uint：u, v, 裁剪材质号, nx, ny, nz, 纹理号, tint(0xAARRGGBB)
+    private static final int AUX_STRIDE = 8;
     private static final int AUX_SLOT_WORDS = MAX_VERTS * AUX_STRIDE;
-    private static final int AUX_VERT_WORDS = MAX_SLOTS * AUX_SLOT_WORDS;
+    // M2 纹理表：每个 sprite 烘焙成 32x32 RGBA8（uint 打包成 r|g<<8|b<<16|a<<24），
+    // 追加在 aux 顶点缓冲尾部，避免单独新增描述符绑定。
+    private static final int TEX_MAX = 1024;
+    private static final int TEX_SIZE = 32;
+    private static final int TEX_WORDS = TEX_SIZE * TEX_SIZE;
+    private static final int AUX_TEX_BASE = MAX_SLOTS * AUX_SLOT_WORDS;
+    private static final int AUX_VERT_WORDS = AUX_TEX_BASE + TEX_MAX * TEX_WORDS;
     private static final int AUX_VERT_BYTES = AUX_VERT_WORDS * 4;
 
     // 辅助表头（uint32 字），与 world_effect.comp 保持一致
@@ -84,6 +92,9 @@ public final class WorldGeometry {
     private static final ByteBuffer INST_DATA = ByteBuffer.allocateDirect(INST_BYTES).order(ByteOrder.LITTLE_ENDIAN);
     private static final int[] HEADER = new int[HDR_WORDS];
     private static final Map<TextureAtlasSprite, Integer> MATERIALS = new HashMap<>();
+    private static final Map<TextureAtlasSprite, Integer> TEXTURES = new HashMap<>();
+    private static final int[] TEX_BAKE = new int[TEX_WORDS];
+    private static int texCount;
     private static final Collector COLLECTOR = new Collector();
     private static final Deque<Integer> FREE_SLOTS = new ArrayDeque<>();
     private static final Map<Key, Integer> ACTIVE = new HashMap<>();
@@ -218,6 +229,8 @@ public final class WorldGeometry {
             SLOT_VALID[i] = false;
         }
         MATERIALS.clear();
+        TEXTURES.clear();
+        texCount = 0;
         java.util.Arrays.fill(HEADER, 0);
         matCount = 0;
         lastCsX = Integer.MIN_VALUE;
@@ -496,6 +509,53 @@ public final class WorldGeometry {
         return mat;
     }
 
+    /**
+     * 给 sprite 分配纹理号并烘焙 32x32 RGBA 到 aux 顶点缓冲尾部的纹理表。
+     * 0 表示无纹理（白色）；1..TEX_MAX-1 为已烘焙纹理。
+     */
+    private static int textureFor(TextureAtlasSprite sprite) {
+        if (sprite == null) return 0;
+        Integer cached = TEXTURES.get(sprite);
+        if (cached != null) return cached;
+        if (texCount >= TEX_MAX - 1) {
+            TEXTURES.put(sprite, 0);
+            warnThrottled("[actrt] 纹理表超过 " + (TEX_MAX - 1) + " 个，后续方块使用白色材质");
+            return 0;
+        }
+        try {
+            SpriteContents contents = sprite.contents();
+            if (contents == null) { TEXTURES.put(sprite, 0); return 0; }
+            NativeImage img = ((SpriteContentsAccessor) contents).actrt$getOriginalImage();
+            int sw = contents.width(), sh = contents.height();
+            if (img == null || sw <= 0 || sh <= 0) { TEXTURES.put(sprite, 0); return 0; }
+            for (int y = 0; y < TEX_SIZE; y++) {
+                int sy = Math.min(sh - 1, (int) ((long) y * sh / TEX_SIZE));
+                for (int x = 0; x < TEX_SIZE; x++) {
+                    int sx = Math.min(sw - 1, (int) ((long) x * sw / TEX_SIZE));
+                    int argb = img.getPixel(sx, sy); // ARGB
+                    int r = (argb >> 16) & 0xFF, g = (argb >> 8) & 0xFF, b = argb & 0xFF, a = (argb >>> 24) & 0xFF;
+                    TEX_BAKE[y * TEX_SIZE + x] = r | (g << 8) | (b << 16) | (a << 24);
+                }
+            }
+            int id = ++texCount;
+            ByteBuffer tb = ByteBuffer.allocateDirect(TEX_WORDS * 4).order(ByteOrder.LITTLE_ENDIAN);
+            tb.asIntBuffer().put(TEX_BAKE);
+            int rc = NativeBridge.uploadBufferRange(AUX_VERT_BUF, tb,
+                    (AUX_TEX_BASE + id * TEX_WORDS) * 4, TEX_WORDS * 4);
+            if (rc != 0) {
+                warnThrottled("[actrt] 纹理上传失败 mat=" + id + " rc=" + rc);
+                TEXTURES.put(sprite, 0);
+                return 0;
+            }
+            TEXTURES.put(sprite, id);
+            return id;
+        } catch (Throwable t) {
+            warnThrottled("[actrt] 读取 sprite 纹理失败: " + t);
+            TEXTURES.put(sprite, 0);
+            return 0;
+        }
+    }
+
     public static boolean tlasReady() { return tlasReady; }
     public static int tlasId() { return TLAS; }
     public static int auxHeaderBufferId() { return auxReady ? AUX_HDR_BUF : 0; }
@@ -526,7 +586,7 @@ public final class WorldGeometry {
         void reset() { vcount = 0; truncated = false; }
 
         private void emit(float x, float y, float z, Vector3fc p, float u, float v, int mat,
-                          float nx, float ny, float nz) {
+                          float nx, float ny, float nz, int tex, int tint) {
             int pi = vcount * 3;
             pos[pi] = x + p.x();
             pos[pi + 1] = y + p.y();
@@ -538,6 +598,8 @@ public final class WorldGeometry {
             aux[ai + 3] = Float.floatToIntBits(nx);
             aux[ai + 4] = Float.floatToIntBits(ny);
             aux[ai + 5] = Float.floatToIntBits(nz);
+            aux[ai + 6] = tex;
+            aux[ai + 7] = tint;
             vcount++;
         }
 
@@ -547,8 +609,11 @@ public final class WorldGeometry {
             TextureAtlasSprite sprite = quad.materialInfo().sprite();
             int mat = sprite == null ? 0 : materialFor(sprite);
             if (mat < 0) return; // 整张纹理透明，不参与投影
+            int tex = sprite == null ? 0 : textureFor(sprite);
+            int tint = instance == null ? 0xFFFFFFFF : instance.getColor();
+            if ((tint >>> 24) == 0) tint = 0xFFFFFFFF;
             float u0 = 0f, v0 = 0f, uw = 1f, vh = 1f;
-            if (mat > 0) {
+            if (sprite != null) {
                 u0 = sprite.getU0(); v0 = sprite.getV0();
                 float u1 = sprite.getU1(), v1 = sprite.getV1();
                 uw = u1 - u0; vh = v1 - v0;
@@ -572,19 +637,19 @@ public final class WorldGeometry {
                 if (d < 0f) { nx = -nx; ny = -ny; nz = -nz; }
             }
             // 顶点顺序与三角形索引一致：0,1,2, 0,2,3
-            emitQuadVertex(x, y, z, p0, q0, mat, u0, v0, uw, vh, nx, ny, nz);
-            emitQuadVertex(x, y, z, p1, q1, mat, u0, v0, uw, vh, nx, ny, nz);
-            emitQuadVertex(x, y, z, p2, q2, mat, u0, v0, uw, vh, nx, ny, nz);
-            emitQuadVertex(x, y, z, p0, q0, mat, u0, v0, uw, vh, nx, ny, nz);
-            emitQuadVertex(x, y, z, p2, q2, mat, u0, v0, uw, vh, nx, ny, nz);
-            emitQuadVertex(x, y, z, p3, q3, mat, u0, v0, uw, vh, nx, ny, nz);
+            emitQuadVertex(x, y, z, p0, q0, mat, u0, v0, uw, vh, nx, ny, nz, tex, tint);
+            emitQuadVertex(x, y, z, p1, q1, mat, u0, v0, uw, vh, nx, ny, nz, tex, tint);
+            emitQuadVertex(x, y, z, p2, q2, mat, u0, v0, uw, vh, nx, ny, nz, tex, tint);
+            emitQuadVertex(x, y, z, p0, q0, mat, u0, v0, uw, vh, nx, ny, nz, tex, tint);
+            emitQuadVertex(x, y, z, p2, q2, mat, u0, v0, uw, vh, nx, ny, nz, tex, tint);
+            emitQuadVertex(x, y, z, p3, q3, mat, u0, v0, uw, vh, nx, ny, nz, tex, tint);
         }
 
         private void emitQuadVertex(float x, float y, float z, Vector3fc p, long packedUV,
                                     int mat, float u0, float v0, float uw, float vh,
-                                    float nx, float ny, float nz) {
+                                    float nx, float ny, float nz, int tex, int tint) {
             float u = 0f, v = 0f;
-            if (mat > 0) {
+            if (tex > 0) {
                 float au = Float.intBitsToFloat((int) packedUV);
                 float av = Float.intBitsToFloat((int) (packedUV >>> 32));
                 u = (au - u0) / uw;
@@ -592,7 +657,7 @@ public final class WorldGeometry {
                 if (u < 0f) u = 0f; else if (u > 1f) u = 1f;
                 if (v < 0f) v = 0f; else if (v > 1f) v = 1f;
             }
-            emit(x, y, z, p, u, v, mat, nx, ny, nz);
+            emit(x, y, z, p, u, v, mat, nx, ny, nz, tex, tint);
         }
     }
 }

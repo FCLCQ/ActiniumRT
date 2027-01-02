@@ -23,7 +23,8 @@ public final class EffectRunner {
     private static final File OFF_FILE = new File("/storage/emulated/0/FCL/.minecraft/actrt-effect-off");
     private static final int PASS_WORLD_EFFECT = 4;
     private static final int PASS_PATHTRACE = 5;
-    // M1 调试开关：存在此文件时用全屏主射线（pathtrace）法线视图覆盖显示，验证主射线/命中。
+    // M2a 开关：存在此文件时用全屏 pathtrace 直接光（纹理材质 + 太阳阴影 + 染色玻璃 RGB 透射）
+    // 覆盖世界画面；不创建则保持原来的半分辨率光追阴影遮罩。
     private static final File PT_DEBUG_FILE = new File("/storage/emulated/0/FCL/.minecraft/actrt-pt-debug");
     private static final double SCALE = 0.5;
     // 与探针保持 64x36：避免每帧在 1x1 与 64x36 之间重建场景上传纹理。
@@ -91,7 +92,7 @@ public final class EffectRunner {
             opened = true;
             float t = (float) (System.nanoTime() * 1e-9);
             if (debugPrimary) {
-                // M1：全屏主射线，输出命中法线可视化（覆盖主颜色）
+                // M2a：全屏主射线 + 材质直接光 + 彩色透射，输出最终颜色覆盖主颜色
                 int p = NativeBridge.framePass(PASS_PATHTRACE, mainW, mainH, t);
                 if (p != 0) throw new IllegalStateException("framePass(pathtrace) rc=" + p);
                 int e = NativeBridge.endFrameComposeRaw(colorView.vkImageView(), mainW, mainH, mainW, mainH);
@@ -100,7 +101,7 @@ public final class EffectRunner {
                 if (loggedMode != 1) {
                     loggedMode = 1;
                     loggedOn = true;
-                    Actrt.LOGGER.info("[actrt] Pathtrace 主射线调试视图已启用 分辨率={}x{} 路径=硬件光追(TLAS+ray_query)",
+                    Actrt.LOGGER.info("[actrt] Pathtrace M2 直接光已启用 分辨率={}x{} 路径=硬件光追(TLAS+ray_query+材质)",
                             mainW, mainH);
                 }
             } else {
