@@ -7,8 +7,7 @@
 //   应用光追结果；实体、方块实体、手、天空等仍然沿用光栅颜色。
 // - 阴影射线到太阳：不透明像素挡住；半透明像素按纹理颜色/alpha 累计 RGB 透射率并继续穿；
 //   所以染色玻璃能在受光面投出带颜色的光，而不是黑块或透明。
-// - 玻璃本体：屏幕空间折射采样 + Fresnel 环境反射 + 太阳高光 + 玻璃本色过滤；
-//   玻璃后方是天空或超出 TLAS 窗口时同样着色，不再突然回退原版。
+// - 玻璃本体：玻璃本色过滤 + Fresnel 环境反射 + 太阳高光；玻璃后方是天空或超出 TLAS 窗口时同样着色。
 //
 // 纹理表由 WorldGeometry 烘焙成 32x32 RGBA8，追加在 aux 顶点缓冲尾部
 // （aux[AUX_TEX_BASE + texId*1024 + y*32 + x] = r|g<<8|b<<16|a<<24）。
@@ -177,17 +176,8 @@ void main() {
             Surf gs = fetchSurf(gInst, gPrim, gBc);
             vec3 gn = gs.normal;
             if (dot(gn, dir) > 0.0) gn = -gn;
-            vec3 gPos = cam + dir * tGlass;
-            vec3 refrDir = refract(dir, gn, 1.0 / 1.5);
-            if (dot(refrDir, refrDir) < 0.01) refrDir = dir;
-            mat4 vp = inverse(pc.invViewProj);
-            vec4 gc = vp * vec4(gPos + refrDir * 0.28, 1.0);
+            // 同正常分支：不做邻域偏移采样，避免折射到玻璃自身画面。
             vec3 bg = raster.rgb;
-            if (gc.w > 1.0e-4) {
-                vec2 rn = gc.xy / gc.w * 0.5 + 0.5;
-                ivec2 rp = clamp(ivec2(rn * vec2(sz)), ivec2(0), sz - ivec2(1));
-                bg = texelFetch(texs[0], rp, 0).rgb;
-            }
             bg *= mix(vec3(1.0), gs.color.rgb, 0.65);
             float ndv = clamp(dot(gn, -dir), 0.0, 1.0);
             float fres = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
@@ -255,24 +245,15 @@ void main() {
         vec3 hue = trans / peak;
         outCol += hue * (loss * 0.14);
     }
-    // 玻璃本体：主射线先碰到一块染色玻璃时，用玻璃法线做屏幕空间折射采样、Fresnel 环境反射、
+    // 玻璃本体：主射线先碰到一块染色玻璃时，用玻璃法线做 Fresnel 环境反射、
     // 太阳高光和独立玻璃色；背景仍乘上面计算出的光追阴影/透射系数。
     if (glassPassed) {
         Surf gs = fetchSurf(gInst, gPrim, gBc);
         vec3 gn = gs.normal;
         if (dot(gn, dir) > 0.0) gn = -gn;
-        vec3 gPos = cam + dir * tGlass;
-        vec3 refrDir = refract(dir, gn, 1.0 / 1.5);
-        if (dot(refrDir, refrDir) < 0.01) refrDir = dir;
-        mat4 vp = inverse(pc.invViewProj);
-        vec4 gc = vp * vec4(gPos + refrDir * 0.28, 1.0);
+        // 屏幕空间折射会采到已经叠加玻璃的画面，等于玻璃折射自己（重影/鬼边）。
+        // 在没有独立的无玻璃背景缓冲之前，直接用当前像素背景做玻璃色过滤，避免自折射。
         vec3 bg = raster.rgb * factor;
-        if (gc.w > 1.0e-4) {
-            vec2 rn = gc.xy / gc.w * 0.5 + 0.5;
-            ivec2 rp = clamp(ivec2(rn * vec2(sz)), ivec2(0), sz - ivec2(1));
-            bg = texelFetch(texs[0], rp, 0).rgb * factor;
-        }
-        // 折射采样可能落到玻璃范围外（比如白地面），不染色会发白；用玻璃本色再过滤一次。
         bg *= mix(vec3(1.0), gs.color.rgb, 0.65);
         float ndv = clamp(dot(gn, -dir), 0.0, 1.0);
         float fres = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
